@@ -291,6 +291,8 @@ async function openModelDrawer(repo) {
       <button class="btn sm" id="dRunpod">${icon("cloud")} Deploy on RunPod</button>
       <a class="btn sm ghost" href="https://huggingface.co/${esc(info.id)}" target="_blank">${icon("external")} huggingface.co</a>
     </div>
+    <div class="section-title">Will it work here?</div>
+    <div id="dInsight"></div>
     <div class="section-title">Files</div>
     <div class="chips" id="presets">
       <button class="chip" data-p="rec">Recommended</button><button class="chip" data-p="all">Everything</button>
@@ -322,6 +324,7 @@ async function openModelDrawer(repo) {
   $("#dAnalyze", el).onclick = () => { close(); go("analyze", { tab: "run", repo: info.id }); };
   $("#dPlan", el).onclick = () => { close(); go("analyze", { tab: "capacity", repo: info.id }); };
   $("#dRunpod", el).onclick = () => { close(); go("deploy", { runpodRepo: info.id }); };
+  mountInsight($("#dInsight", el), { repo: info.id });
   $("#dGo", el).onclick = async () => {
     if (!sel.size) return toast("Select at least one file");
     try {
@@ -426,11 +429,126 @@ async function viewDownloads(root, ctx) {
   every(1000, render);
 }
 
+// ======================================================================= MODEL INSIGHT (will it work? how to use it?)
+const ENGINE_LABEL = { mlx: "MLX", llamacpp: "llama.cpp", ollama: "Ollama", vllm: "vLLM", tasks: "Task server", runpod: "RunPod" };
+const TASK_TONE = { chat: "green", embeddings: "cyan", reranker: "cyan", classifier: "amber", seq2seq: "violet", "vision-chat": "pink", speech: "violet", "image-gen": "red", unknown: "" };
+const CHAT_TASKS = new Set(["chat", "seq2seq", "vision-chat", "classifier"]);
+const TRY_ROUTE = { embeddings: "embeddings", reranker: "rerank", classifier: "classify" };
+const verdictMark = (ok) => `<span class="iv ${ok === true ? "ok" : ok === false ? "no" : "maybe"}">${ok === true ? "✔" : ok === false ? "✖" : "?"}</span>`;
+const num1 = (v) => (typeof v === "number" ? v.toFixed(1) : v ?? "?");
+
+function insightHTML(info, { useLabel } = {}) {
+  const rec = info.recommended;
+  const rank = (v) => (v.ok === true ? 0 : v.ok == null ? 1 : 2);
+  const engines = Object.entries(info.engines || {}).sort(([, a], [, b]) => rank(a) - rank(b));
+  const fit = info.fit;
+  const fitLine = fit ? (fit.fits
+    ? `<span class="pill green">fits in memory</span> <span class="small muted">best as <b>${esc(fit.precision || "")}</b> · ~${num1(fit.need_gb)} GB of ${num1(fit.usable_gb)} GB usable${fit.tps ? ` · ~${Math.round(fit.tps)} tok/s` : ""}</span>`
+    : `<span class="pill red">too big for this machine</span> <span class="small muted">${esc(fit.verdict || "Quantize it or deploy on RunPod.")}</span>`) : "";
+  return `<div class="insight">
+    <div class="row between wrap" style="gap:8px">
+      <div class="row wrap" style="gap:6px"><span class="pill ${TASK_TONE[info.task] || ""}">${esc(info.task_label || info.task)}</span>
+        ${info.model_type ? `<span class="pill mono">${esc(info.model_type)}</span>` : ""}
+        ${(info.formats || []).map(fmtBadge).join("")}</div>
+      ${rec ? `<div class="row wrap" style="gap:8px"><span class="small muted">Best engine</span><span class="pill green">${esc(ENGINE_LABEL[rec] || rec)}</span>
+        ${useLabel ? `<button class="btn sm primary" data-ins-use="${esc(rec)}">${icon("rocket")} ${esc(useLabel)}</button>` : ""}</div>`
+        : `<span class="pill red">no engine can run it here</span>`}
+    </div>
+    ${fitLine ? `<div class="mt-s">${fitLine}</div>` : ""}
+    <div class="ins-engines mt-s">${engines.map(([k, v]) => `<div class="ins-eng ${v.ok === true ? "ok" : v.ok === false ? "no" : "maybe"}">${verdictMark(v.ok)}<b>${esc(ENGINE_LABEL[k] || k)}</b><span class="small muted">${esc(v.why)}</span></div>`).join("")}</div>
+    ${info.usage ? `<div class="small mt-s">Once running, call it with <code>${esc(info.usage)}</code>${CHAT_TASKS.has(info.task) ? " - the Playground works too." : " - or use the <b>Try</b> button on its endpoint card."}</div>` : ""}
+    ${(info.tips || []).length ? `<ul class="ins-tips">${info.tips.map((t) => `<li>${md(t).replace(/^\s*<p>|<\/p>\s*$/g, "")}</li>`).join("")}</ul>` : ""}
+    <div class="ins-ai mt-s"><div class="row between"><b class="small">${icon("sparkles")} AI tips</b><button class="btn sm ghost" data-ins-refresh title="Ask again">${icon("refresh")}</button></div><div data-ins-ai class="mt-s"></div></div>
+  </div>`;
+}
+
+/** Render the rule-based verdict for a model, then fill in AI tips (cached on the server). src = {path} or {repo}. */
+async function mountInsight(box, src, { useLabel, onUse, onInfo, aiTips = true } = {}) {
+  box.innerHTML = `<div class="row small muted"><span class="spinner"></span> Checking what this model is and which engines can run it…</div>`;
+  let info;
+  try { info = await api("/api/model/insight", { method: "POST", body: src }); }
+  catch (e) { if (box.isConnected) box.innerHTML = `<div class="small muted">Couldn't inspect this model: ${esc(e.message)}</div>`; return null; }
+  if (!box.isConnected) return info;
+  box.innerHTML = insightHTML(info, { useLabel });
+  onInfo?.(info);
+  $$("[data-ins-use]", box).forEach((b) => (b.onclick = () => onUse?.(b.dataset.insUse, info)));
+  const ai = $("[data-ins-ai]", box);
+  const loadTips = async (refresh = false) => {
+    ai.innerHTML = `<div class="row small muted"><span class="spinner"></span> Asking AI how to run and use it…</div>`;
+    try {
+      const t = await api("/api/model/tips", { method: "POST", body: { ...src, refresh } });
+      if (!ai.isConnected) return;
+      ai.innerHTML = `<div class="md small">${md(t.markdown)}</div><div class="dim small mt-s">${t.cached ? "Saved answer" : "Fresh answer"} · ${esc(String(t.provider || "").replace(/^endpoint:.*/, "your endpoint"))}</div>`;
+      wireMarkdown(ai);
+    } catch (e) {
+      if (!ai.isConnected) return;
+      ai.innerHTML = /Gemini API key|no AI provider|provider/i.test(e.message)
+        ? `<div class="small muted">Add a Gemini API key in <a href="#/settings">Settings</a> (or start a chat model on Deploy) to get AI tips about using this model.</div>`
+        : `<div class="small muted">${esc(e.message)}</div>`;
+    }
+  };
+  $("[data-ins-refresh]", box).onclick = () => loadTips(true);
+  if (aiTips) loadTips(); else ai.innerHTML = `<button class="btn sm ai" data-ins-ask>${icon("sparkles")} Ask AI how to use it</button>`;
+  $("[data-ins-ask]", box)?.addEventListener("click", () => loadTips());
+  return info;
+}
+
+function openInsight(m) {
+  const { el, close } = openModal(`<div class="row between"><div style="min-width:0"><h2>${icon("sparkles")} Will it work?</h2><div class="muted small mono ellipsis">${esc(m.path || m.repo)}</div></div><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+    <div id="insBox" class="mt"></div>`);
+  mountInsight($("#insBox", el), m.path ? { path: m.path } : { repo: m.repo }, {
+    useLabel: m.path ? "Run it" : null,
+    onUse: (backend) => { close(); go("deploy", { path: m.path, backend }); },
+  });
+}
+
+/** Try a non-chat endpoint: embeddings → similarity matrix, reranker → ranking, classifier → labels. */
+function openTry(e) {
+  const route = TRY_ROUTE[e.task];
+  const form = {
+    embeddings: `<label class="field">Sentences (one per line)<textarea id="tIn" rows="5">A cat sits on the mat.\nA kitten is resting on a rug.\nThe stock market fell today.</textarea></label>`,
+    rerank: `<label class="field">Query<input id="tQ" value="How do I make pasta?"></label>
+      <label class="field mt-s">Documents (one per line)<textarea id="tIn" rows="5">Boil water, add salt and cook the pasta for 9 minutes.\nThe Eiffel Tower is in Paris.\nDrain the pasta and toss it with sauce.</textarea></label>`,
+    classify: `<label class="field">Texts (one per line)<textarea id="tIn" rows="5">I love this product!\nThis was a waste of money.</textarea></label>`,
+  }[route];
+  const { el } = openModal(`<div class="row between"><h2>${icon("bolt")} Try ${esc(e.name)}</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+    <div class="muted small">${esc(e.task)} · <code>POST ${esc(e.base_url)}/${route}</code></div>
+    <div class="mt">${form}</div>
+    <div class="row mt" style="justify-content:flex-end"><button class="btn primary" id="tGo">${icon("send")} Run</button></div>
+    <div id="tOut" class="mt"></div>`);
+  $("#tGo", el).onclick = async () => {
+    const lines = $("#tIn", el).value.split("\n").map((s) => s.trim()).filter(Boolean);
+    if (!lines.length) return toast("Enter some text");
+    const payload = route === "embeddings" ? { input: lines } : route === "rerank" ? { query: $("#tQ", el).value, documents: lines } : { input: lines };
+    const out = $("#tOut", el);
+    out.innerHTML = `<div class="row small muted"><span class="spinner"></span> Running…</div>`;
+    const t0 = performance.now();
+    try {
+      const r = await api(`/api/endpoints/${e.id}/try`, { method: "POST", body: { route, payload } });
+      const ms = Math.round(performance.now() - t0);
+      if (route === "embeddings") {
+        const vecs = (r.data || []).sort((a, b) => a.index - b.index).map((d) => d.embedding);
+        const norm = vecs.map((v) => Math.hypot(...v) || 1);
+        const cos = (i, j) => vecs[i].reduce((s, x, k) => s + x * vecs[j][k], 0) / (norm[i] * norm[j]);
+        out.innerHTML = `<div class="small muted">${vecs.length} vectors × ${vecs[0]?.length || 0} dims · ${ms} ms. Cosine similarity (1 = same meaning):</div>
+          <div class="table-wrap mt-s"><table><thead><tr><th></th>${lines.map((_, i) => `<th>#${i + 1}</th>`).join("")}</tr></thead><tbody>
+          ${lines.map((l, i) => `<tr><td class="ellipsis" style="max-width:260px" title="${esc(l)}">#${i + 1} ${esc(l)}</td>${lines.map((_, j) => { const c = cos(i, j); return `<td style="background:rgba(var(--a1),${Math.max(0, c) * 0.35})">${c.toFixed(2)}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`;
+      } else if (route === "rerank") {
+        const res = (r.results || []).slice().sort((a, b) => b.relevance_score - a.relevance_score);
+        out.innerHTML = `<div class="small muted">${ms} ms · most relevant first</div><div class="col mt-s" style="gap:6px">${res.map((x) => `<div class="row" style="gap:10px"><span class="pill ${x.relevance_score > 0.5 ? "green" : ""}">${x.relevance_score.toFixed(3)}</span><span class="small">${esc(lines[x.index] ?? "")}</span></div>`).join("")}</div>`;
+      } else {
+        const res = r.results || r.data || [];
+        out.innerHTML = `<div class="small muted">${ms} ms</div><div class="col mt-s" style="gap:6px">${res.map((x, i) => { const top = Array.isArray(x) ? x[0] : x.labels?.[0] || x; return `<div class="row" style="gap:10px"><span class="pill violet">${esc(top.label ?? "?")}</span><span class="dim small">${top.score != null ? top.score.toFixed(3) : ""}</span><span class="small">${esc(lines[i] ?? "")}</span></div>`; }).join("")}</div>`;
+      }
+    } catch (err) { out.innerHTML = `<div class="small" style="color:var(--red)">${esc(err.message)}</div>`; }
+  };
+}
+
 function openUseMenu(m) {
   const { el, close } = openModal(`
     <h2>${esc(m.name)}</h2><div class="muted mono small">${esc(m.path)}</div>
     <div class="grid g3 mt">
-      ${[["analyze", "sparkles", "", "Analyze", "Gemini: will it run here?"], ["assistant", "code", "pink", "Edit code", "Claude Code / Codex / Gemini"],
+      ${[["insight", "sparkles", "green", "Will it work?", "Engines, tips, how to use it"], ["analyze", "chart", "", "Analyze", "Gemini: deep analysis"], ["assistant", "code", "pink", "Edit code", "Claude Code / Codex / Gemini"],
          ["quantize", "layers", "amber", "Quantize", "MLX / GGUF / AWQ…"], ["deploy", "rocket", "green", "Deploy", "Serve locally"],
          ["capacity", "chart", "cyan", "Plan capacity", "RunPod sizing"], ["quality", "gauge", "cyan", "Check quality", "Compare with the original"],
          ["reveal", "folder", "", "Show in folder", "Open in Finder"], ...(m.library ? [["trash", "trash", "red", "Move to Trash", "Frees " + fmtBytes(m.size)]] : [])]
@@ -440,6 +558,7 @@ function openUseMenu(m) {
     const a = c.dataset.u; close();
     if (a === "reveal") return api("/api/reveal", { method: "POST", body: { path: m.path } });
     if (a === "quality") return openQualityCheck({ candidate: m.path });
+    if (a === "insight") return openInsight(m);
     if (a === "trash") return trashModel(m, m.onChange);
     if (a === "analyze") return go("analyze", { tab: "run", path: m.path });
     if (a === "capacity") return go("analyze", { tab: "capacity", path: m.path });
@@ -984,10 +1103,11 @@ async function viewDeploy(root) {
         <div class="row"><div class="action-card"><div class="ic green">${icon("cpu")}</div></div><div><h3>Run locally</h3><div class="desc" style="margin:0">OpenAI-compatible server on this ${esc(sys.accelerator?.name || "machine")}.</div></div></div>
         ${modelSourceHTML("dl", { allowRepo: false })}
         <div class="grid g3">
-          <label class="field">Engine<select id="dlBackend"><option value="auto">Auto-detect</option><option value="mlx">MLX (Apple)</option><option value="llamacpp">llama.cpp (GGUF)</option><option value="vllm">vLLM (NVIDIA)</option><option value="ollama">Ollama (GGUF)</option></select></label>
+          <label class="field">Engine<select id="dlBackend"><option value="auto">Auto-detect</option><option value="mlx">MLX (Apple)</option><option value="llamacpp">llama.cpp (GGUF)</option><option value="vllm">vLLM (NVIDIA)</option><option value="ollama">Ollama (GGUF)</option><option value="tasks">Task server (non-chat)</option></select></label>
           <label class="field">Context<input id="dlCtx" type="number" value="8192"></label>
           <label class="field">Port<input id="dlPort" type="number" placeholder="auto"></label>
         </div>
+        <div id="dlInsight" class="ins-box"></div>
         <button class="btn primary lg" id="dlGo">${icon("rocket")} Launch locally</button>
       </div>
       <div class="card col" style="gap:14px">
@@ -1012,6 +1132,26 @@ async function viewDeploy(root) {
     <div id="epList" class="grid auto mt-s"></div>
     <div id="dConsole" class="mt" style="display:none">${consoleHTML("Server log")}</div>`;
   wireModelSource(root, "dl", h);
+  let dlPicked = false;  // the user chose an engine by hand - don't override it
+  $("#dlBackend", root).addEventListener("change", () => (dlPicked = true));
+  if (h.backend && [...$("#dlBackend", root).options].some((o) => o.value === h.backend)) { $("#dlBackend", root).value = h.backend; dlPicked = true; }
+  let dlSeq = 0;
+  const dlInspect = () => {
+    const src = readModelSource(root, "dl"); const box = $("#dlInsight", root);
+    if (!src?.path) { box.innerHTML = ""; return; }
+    const seq = ++dlSeq;
+    mountInsight(box, { path: src.path }, {
+      aiTips: false,
+      onInfo: (info) => {
+        if (seq !== dlSeq || dlPicked || !info.recommended) return;
+        const sel = $("#dlBackend", root);
+        if ([...sel.options].some((o) => o.value === info.recommended)) sel.value = info.recommended;
+      },
+    });
+  };
+  $("#dl-sel", root).addEventListener("change", () => { dlPicked = false; dlInspect(); });
+  $("#dl-path", root)?.addEventListener("change", dlInspect);
+  dlInspect();
   const cost = () => { const o = $("#rpGpu", root).selectedOptions[0]; const r = Math.max(1, +$("#rpReps", root).value || 1); $("#rpCost", root).textContent = `${money(o.dataset.price * $("#rpCount", root).value * r)}/hr${r > 1 ? ` (${r} pods)` : ""}`; };
   $("#rpGpu", root).onchange = cost; $("#rpCount", root).onchange = cost; $("#rpReps", root).oninput = cost; cost();
   const findInt4 = async (auto) => {
@@ -1028,15 +1168,28 @@ async function viewDeploy(root) {
   };
   $("#rpFind", root).onclick = () => findInt4(false);
   if (h.precision === "int4" && h.runpodRepo && !/awq|gptq/i.test(h.runpodRepo)) findInt4(true);
-  $("#dlGo", root).onclick = async () => {
-    const src = readModelSource(root, "dl"); if (!src?.path) return toast("Choose a model");
+  const launchLocal = async (path, backend, force = false) => {
     try {
-      const ep = await api("/api/deploy/local", { method: "POST", body: { path: src.path, backend: $("#dlBackend", root).value, ctx: +$("#dlCtx", root).value, port: $("#dlPort", root).value || null } });
-      toast(`Starting ${ep.name} with ${ep.backend}…`, "ok");
+      const ep = await api("/api/deploy/local", { method: "POST", body: { path, backend, force, ctx: +$("#dlCtx", root).value, port: $("#dlPort", root).value || null } });
+      toast(`Starting ${ep.name} with ${ENGINE_LABEL[ep.backend] || ep.backend}…`, "ok");
       $("#dConsole", root).style.display = "";
       attachConsole($("#dConsole", root), ep.job_id, { title: `Server · ${ep.name}` });
       renderEps();
-    } catch (e) { toastErr(e); }
+    } catch (e) {
+      if (e.data?.code !== "incompatible") return toastErr(e);
+      const alt = e.data.suggested;
+      const { el, close } = openModal(`<h2>${icon("x")} This engine can't run this model</h2>
+        <div class="muted mt-s">${esc(e.data.msg)}</div>
+        <div class="row mt wrap" style="justify-content:flex-end"><button class="btn ghost" data-close>Cancel</button>
+          <button class="btn" id="incForce" title="Try anyway - it will most likely fail">Launch anyway</button>
+          ${alt ? `<button class="btn primary" id="incAlt">${icon("rocket")} Use ${esc(ENGINE_LABEL[alt] || alt)}</button>` : ""}</div>`);
+      $("#incForce", el).onclick = () => { close(); launchLocal(path, backend, true); };
+      if (alt) $("#incAlt", el).onclick = () => { close(); $("#dlBackend", root).value = alt; launchLocal(path, alt); };
+    }
+  };
+  $("#dlGo", root).onclick = () => {
+    const src = readModelSource(root, "dl"); if (!src?.path) return toast("Choose a model");
+    launchLocal(src.path, $("#dlBackend", root).value);
   };
   $("#rpGo", root).onclick = async () => {
     const model = $("#rpModel", root).value.trim(); if (!model) return toast("Enter a Hugging Face model id");
@@ -1064,7 +1217,7 @@ async function viewDeploy(root) {
     const box = $("#epList", root); if (!box) return;
     box.innerHTML = eps.map((e) => `<div class="card">
       <div class="row between"><b class="ellipsis">${esc(e.name)}</b>${statusPill(e.status)}</div>
-      <div class="chips mt-s"><span class="pill ${e.kind === "runpod" || e.kind === "group" ? "pink" : e.kind === "local" ? "green" : ""}">${e.kind === "group" ? `${(e.replicas || []).length} replicas` : esc(e.kind)}</span><span class="pill">${esc(e.backend)}</span>${e.price_hr ? `<span class="pill amber">${money(e.price_hr)}/h</span>` : ""}</div>
+      <div class="chips mt-s"><span class="pill ${e.kind === "runpod" || e.kind === "group" ? "pink" : e.kind === "local" ? "green" : ""}">${e.kind === "group" ? `${(e.replicas || []).length} replicas` : esc(e.kind)}</span><span class="pill">${esc(ENGINE_LABEL[e.backend] || e.backend)}</span>${e.task && e.task !== "chat" ? `<span class="pill ${TASK_TONE[e.task] || ""}">${esc(e.task)}</span>` : ""}${e.price_hr ? `<span class="pill amber">${money(e.price_hr)}/h</span>` : ""}</div>
       <div class="mono small muted mt-s ellipsis">${esc(e.base_url)}</div><div class="small dim ellipsis">${esc(e.model)}</div>
       ${e.detail ? `<div class="small dim mt-s">${esc(e.detail)}</div>` : ""}
       ${e.kind === "group" ? `<div class="chips mt-s">${(e.replicas || []).map((m) => `<span class="pill ${m.status === "ready" ? "green" : m.status === "failed" ? "red" : "amber"}" title="${esc(m.base_url)}">${esc(m.name)}</span>`).join("")}</div>` : ""}
@@ -1072,8 +1225,9 @@ async function viewDeploy(root) {
       ${needsHelp(e) ? `<div class="row mt-s" style="padding:10px 12px;border-radius:12px;background:rgba(239,68,68,.07);border:1px solid rgba(239,68,68,.25)">
         <span class="small grow">${e.status === "error" ? "This deployment failed." : "Still starting after a long time."} Let AI read the logs and fix it.</span>
         <button class="btn sm ai" data-fix="${e.id}" data-name="${esc(e.name)}">${icon("sparkles")} Fix with AI</button></div>` : ""}
-      <div class="row mt wrap"><button class="btn sm primary" data-chat="${e.id}" ${e.status !== "ready" ? "disabled" : ""}>${icon("chat")} Chat</button>
-        <button class="btn sm" data-bench="${e.id}" ${e.status !== "ready" ? "disabled" : ""} title="Measure real speed under load">${icon("gauge")} Speed test</button>
+      <div class="row mt wrap">${TRY_ROUTE[e.task] ? `<button class="btn sm primary" data-try="${e.id}" ${e.status !== "ready" ? "disabled" : ""}>${icon("bolt")} Try</button>` : ""}
+        ${CHAT_TASKS.has(e.task || "chat") ? `<button class="btn sm ${TRY_ROUTE[e.task] ? "" : "primary"}" data-chat="${e.id}" ${e.status !== "ready" ? "disabled" : ""}>${icon("chat")} Chat</button>` : ""}
+        ${(e.task || "chat") === "chat" ? `<button class="btn sm" data-bench="${e.id}" ${e.status !== "ready" ? "disabled" : ""} title="Measure real speed under load">${icon("gauge")} Speed test</button>` : ""}
         ${e.job_id ? `<button class="btn sm" data-log="${e.job_id}">${icon("file")} Logs</button>` : ""}
         <button class="btn sm" data-cp="${esc(e.base_url)}">${icon("copy")}</button><div class="grow"></div>
         <button class="btn sm danger" data-stop="${e.id}" data-kind="${e.kind}">${icon("stop")} ${e.kind === "runpod" || e.kind === "group" ? "Terminate" : e.kind === "local" ? "Stop" : "Remove"}</button></div>
@@ -1082,6 +1236,7 @@ async function viewDeploy(root) {
     $$("[data-fix]", box).forEach((b) => (b.onclick = () => askAI({ kind: "endpoint", id: b.dataset.fix, title: b.dataset.name, onFixed: renderEps })));
     const byId = Object.fromEntries(eps.map((e) => [e.id, e]));
     $$("[data-bench]", box).forEach((b) => (b.onclick = () => openSpeedTest(byId[b.dataset.bench])));
+    $$("[data-try]", box).forEach((b) => (b.onclick = () => openTry(byId[b.dataset.try])));
     $$("[data-scale]", box).forEach((b) => (b.onclick = async () => {
       const e = byId[b.dataset.scale], to = +b.dataset.to, now = replicaCount(e);
       const pod = podPrice(e);
@@ -1237,13 +1392,14 @@ function openSpeedTest(e) {
 async function viewPlayground(root) {
   const h = take() || {};
   const eps = await api("/api/endpoints");
-  const ready = eps.filter((e) => e.status === "ready");
+  const chatty = (e) => CHAT_TASKS.has(e.task || "chat");
+  const ready = eps.filter((e) => e.status === "ready" && chatty(e));
   if (!eps.length) {
     root.innerHTML = `<div class="card">${empty("chat", "No endpoints yet", "Deploy a model (locally or on RunPod) or add an existing OpenAI-compatible endpoint.", `<button class="btn primary" id="toDep">${icon("rocket")} Go to Deploy</button>`)}</div>`;
     $("#toDep", root).onclick = () => go("deploy");
     return;
   }
-  const epOptions = (sel) => eps.map((e) => `<option value="${e.id}" ${e.id === sel ? "selected" : ""} ${e.status !== "ready" ? "disabled" : ""}>${esc(e.name)} ${e.status !== "ready" ? `(${e.status})` : ""}</option>`).join("");
+  const epOptions = (sel) => eps.map((e) => `<option value="${e.id}" ${e.id === sel ? "selected" : ""} ${e.status !== "ready" || !chatty(e) ? "disabled" : ""}>${esc(e.name)} ${!chatty(e) ? `(${e.task} - use Try on Deploy)` : e.status !== "ready" ? `(${e.status})` : ""}</option>`).join("");
   const firstA = h.endpoint || ready[0]?.id;
   const firstB = ready.find((e) => e.id !== firstA)?.id || firstA;
   const stats = (k) => `<div class="card" style="padding:14px"><div class="dim small">LAST RESPONSE <span class="abOnly">· ${k}</span></div>

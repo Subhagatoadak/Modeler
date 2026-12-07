@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 
-from . import runpod
+from . import modelinfo, runpod
 from .config import app_dir
 from .jobs import JobRunner
 from .util import which
@@ -24,7 +24,168 @@ BACKENDS = {
     "llamacpp": {"label": "llama.cpp server", "platforms": ["apple", "cuda", "cpu"]},
     "vllm": {"label": "vLLM", "platforms": ["cuda"]},
     "ollama": {"label": "Ollama", "platforms": ["apple", "cuda", "cpu"]},
+    "tasks": {"label": "Task server", "platforms": ["apple", "cuda", "cpu"]},
 }
+
+# Task server: one OpenAI-style server for the non-chat models mlx-lm / llama.cpp can't run
+# (embeddings, rerankers, classifiers, encoder-decoder, vision-language, speech). Written to the app folder on launch.
+TASK_SERVER = r'''
+"""Modeler task server: serves one Hugging Face model with OpenAI-style routes chosen by --task."""
+import argparse, base64, io, time, uuid
+import torch, uvicorn
+from fastapi import FastAPI, HTTPException, Request
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model", required=True); ap.add_argument("--name", required=True)
+ap.add_argument("--port", type=int, required=True); ap.add_argument("--task", required=True)
+args = ap.parse_args()
+task = args.task
+device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+print(f"loading {args.model} as {task} on {device}", flush=True)
+info = {}
+if task == "embeddings":
+    from sentence_transformers import SentenceTransformer
+    model = SentenceTransformer(args.model, device=device)
+    info["dimensions"] = model.get_sentence_embedding_dimension()
+elif task == "reranker":
+    from sentence_transformers import CrossEncoder
+    model = CrossEncoder(args.model, device=device)
+else:
+    from transformers import pipeline
+    kind = {"classifier": "text-classification", "seq2seq": "text2text-generation", "speech": "automatic-speech-recognition",
+            "vision-chat": "image-text-to-text"}[task]
+    model = pipeline(kind, model=args.model, device=device if device != "mps" or task != "speech" else "cpu")
+print(f"ready: {args.name} ({task})", flush=True)
+app = FastAPI()
+
+
+def ok(text_or_list, name="input"):
+    items = [text_or_list] if isinstance(text_or_list, str) else text_or_list
+    if not isinstance(items, list) or not items or not all(isinstance(t, str) for t in items):
+        raise HTTPException(400, f"{name} must be a string or a list of strings")
+    return items
+
+
+@app.get("/v1/models")
+def models():
+    return {"object": "list", "data": [{"id": args.name, "object": "model", "owned_by": "modeler", "task": task, **info}]}
+
+
+@app.post("/v1/embeddings")
+def embeddings(body: dict):
+    if task != "embeddings":
+        raise HTTPException(400, f"this endpoint serves a {task} model, not an embedding model")
+    texts = ok(body.get("input"))
+    vecs = model.encode(texts, normalize_embeddings=True, batch_size=32, convert_to_numpy=True)
+    n = sum(len(model.tokenizer.tokenize(t)) for t in texts)
+    return {"object": "list", "model": args.name, "usage": {"prompt_tokens": n, "total_tokens": n},
+            "data": [{"object": "embedding", "index": i, "embedding": v.tolist()} for i, v in enumerate(vecs)]}
+
+
+@app.post("/v1/rerank")
+def rerank(body: dict):
+    if task != "reranker":
+        raise HTTPException(400, f"this endpoint serves a {task} model, not a reranker")
+    q, docs = body.get("query"), ok(body.get("documents"), "documents")
+    scores = model.predict([(q, d) for d in docs]).tolist()
+    order = sorted(range(len(docs)), key=lambda i: -scores[i])[: body.get("top_n") or len(docs)]
+    return {"model": args.name, "results": [{"index": i, "relevance_score": scores[i], "document": docs[i]} for i in order]}
+
+
+@app.post("/v1/classify")
+def classify(body: dict):
+    if task != "classifier":
+        raise HTTPException(400, f"this endpoint serves a {task} model, not a classifier")
+    texts = ok(body.get("input"))
+    return {"model": args.name, "data": [{"index": i, "labels": r if isinstance(r, list) else [r]}
+                                           for i, r in enumerate(model(texts, top_k=body.get("top_k", 3)))]}
+
+
+@app.post("/v1/audio/transcriptions")
+async def transcribe(request: Request):
+    if task != "speech":
+        raise HTTPException(400, f"this endpoint serves a {task} model, not a speech model")
+    form = await request.form()
+    f = form.get("file")
+    if f is None:
+        raise HTTPException(400, "send the audio as multipart field 'file'")
+    out = model(await f.read(), return_timestamps=True)
+    return {"text": out["text"]}
+
+
+def last_user(messages):
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            return m.get("content")
+    raise HTTPException(400, "no user message")
+
+
+@app.post("/v1/chat/completions")
+def chat(body: dict):
+    msgs = body.get("messages") or []
+    max_new = int(body.get("max_tokens") or 256)
+    if task == "seq2seq":
+        prompt = last_user(msgs)
+        prompt = prompt if isinstance(prompt, str) else " ".join(p.get("text", "") for p in prompt if isinstance(p, dict))
+        text = model(prompt, max_new_tokens=max_new)[0]["generated_text"]
+    elif task == "vision-chat":
+        conv = []
+        for m in msgs:
+            c = m.get("content")
+            parts = [{"type": "text", "text": c}] if isinstance(c, str) else []
+            for p in c if isinstance(c, list) else []:
+                if p.get("type") == "image_url":
+                    parts.append({"type": "image", "url": p["image_url"]["url"]})
+                elif p.get("type") == "text":
+                    parts.append({"type": "text", "text": p["text"]})
+            conv.append({"role": m.get("role", "user"), "content": parts})
+        out = model(text=conv, max_new_tokens=max_new, return_full_text=False)
+        text = out[0]["generated_text"] if isinstance(out[0]["generated_text"], str) else out[0]["generated_text"][-1]["content"]
+    elif task == "classifier":
+        prompt = last_user(msgs)
+        labels = model(prompt if isinstance(prompt, str) else str(prompt), top_k=3)
+        text = "\n".join(f"{l['label']}: {l['score']:.3f}" for l in labels)
+    else:
+        raise HTTPException(400, f"chat is not available for a {task} model - use its own route")
+    reply = {"id": "chatcmpl-" + uuid.uuid4().hex[:12], "object": "chat.completion", "created": int(time.time()),
+             "model": args.name, "choices": [{"index": 0, "finish_reason": "stop",
+                                               "message": {"role": "assistant", "content": text}}]}
+    if body.get("stream"):  # one chunk is enough for OpenAI clients and the Playground
+        from fastapi.responses import StreamingResponse
+        import json
+        chunk = {**reply, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": text}}]}
+        return StreamingResponse(iter([f"data: {json.dumps(chunk)}\n\n", "data: [DONE]\n\n"]), media_type="text/event-stream")
+    return reply
+
+
+uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+'''
+TASK_PACKAGES = {"embeddings": ["sentence-transformers"], "reranker": ["sentence-transformers"],
+                 "classifier": ["transformers", "torch"], "seq2seq": ["transformers", "torch", "sentencepiece"],
+                 "speech": ["transformers", "torch", "python-multipart"],
+                 "vision-chat": ["transformers", "torch", "pillow", "accelerate"]}
+TASKS = tuple(TASK_PACKAGES)
+
+# log lines that mean the server is up but can never answer (e.g. mlx-lm loading an unsupported architecture)
+FATAL_LOG = re.compile(r"(generation thread died|Model type \S+ not supported|is not supported|CUDA out of memory|"
+                       r"OutOfMemoryError|out of memory|Failed to load model|failed to load model|error loading model|"
+                       r"No such file or directory|KeyError: |ValueError: |RuntimeError: )")
+
+
+def explain_failure(lines: list[str], task: str = "chat") -> str:
+    """One readable sentence from a server log."""
+    text = "\n".join(lines[-400:])
+    m = re.search(r"Model type (\S+) not supported", text)
+    if m:
+        kind = "an embedding model" if m.group(1) in modelinfo.EMBED_TYPES else f"a '{m.group(1)}' model"
+        return (f"MLX can't load {kind} (model type '{m.group(1)}' is not supported by mlx-lm)"
+                + (" - relaunch it with the Task server engine" if m.group(1) in modelinfo.EMBED_TYPES else ""))
+    if re.search(r"out of memory|OutOfMemory", text, re.I):
+        return "ran out of memory - use a smaller/quantized model or a shorter context"
+    for line in reversed(lines[-400:]):
+        if FATAL_LOG.search(line):
+            return line.strip()[:240]
+    return "the server is up but could not answer a test request - see logs"
 
 
 @dataclass
@@ -52,6 +213,7 @@ class Endpoint:
     ready_at: float | None = None
     last_used: float | None = None
     metrics: dict = field(default_factory=dict)  # last vLLM metrics snapshot
+    task: str = "chat"  # chat | embeddings | reranker | classifier | seq2seq | vision-chat | speech
 
     def spent(self, now: float | None = None, since: float = 0.0) -> float:
         """USD billed so far for this pod (RunPod bills from creation until termination)."""
@@ -136,7 +298,17 @@ def pick_gguf(path: Path) -> Path | None:
 
 
 def detect_backend(path: str, system_kind: str) -> str:
+    """Best engine for this model on this machine (looks at what kind of model it is first)."""
     p = Path(path).expanduser()
+    if p.exists():
+        try:
+            info = modelinfo.inspect_local(str(p), system_kind)
+        except ValueError:
+            info = None
+        if info and info["task"] != "chat":
+            if info["recommended"]:
+                return info["recommended"]
+            raise ValueError(f"{info['task_label']}: {next(iter(info['engines'].values()))['why']}")
     gguf = pick_gguf(p) if p.exists() else None
     if gguf and (p.is_file() or not (p / "config.json").exists()):
         return "llamacpp"
@@ -149,10 +321,18 @@ def detect_backend(path: str, system_kind: str) -> str:
     raise ValueError("No GPU detected - quantize this model to GGUF first, then serve it with llama.cpp.")
 
 
-def local_command(backend: str, path: str, port: int, ctx: int, name: str) -> tuple[list[str], str, str]:
+def local_command(backend: str, path: str, port: int, ctx: int, name: str, task: str = "chat") -> tuple[list[str], str, str]:
     """Returns (command, base_url, model_name)."""
     p = Path(path).expanduser()
     base = f"http://127.0.0.1:{port}/v1"
+    if backend == "tasks":
+        if task not in TASKS:
+            raise ValueError(f"the task server runs {', '.join(TASKS)} models - this one is '{task}'")
+        script = app_dir() / "task_server.py"
+        script.write_text(TASK_SERVER.lstrip())
+        withs = [x for pkg in ["fastapi", "uvicorn", *TASK_PACKAGES[task]] for x in ("--with", pkg)]
+        return (["uv", "run", "--no-project", "--python", "3.12", *withs, "python", str(script), "--model", str(p),
+                 "--name", name, "--port", str(port), "--task", task], base, name)
     if backend == "mlx":
         return (["uvx", "--python", "3.12", "--from", "mlx-lm", "mlx_lm.server", "--model", str(p),
                  "--host", "127.0.0.1", "--port", str(port)], base, str(p))
@@ -161,8 +341,8 @@ def local_command(backend: str, path: str, port: int, ctx: int, name: str) -> tu
         if not gguf:
             raise ValueError("no .gguf file found - quantize to GGUF first")
         binary = which("llama-server") or "llama-server"
-        return ([binary, "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "-c", str(ctx), "-ngl", "999"],
-                base, gguf.stem)
+        return ([binary, "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "-c", str(ctx), "-ngl", "999",
+                 *(["--embedding", "--pooling", "mean"] if task == "embeddings" else [])], base, gguf.stem)
     if backend == "vllm":
         return (["uvx", "--python", "3.12", "vllm", "serve", str(p), "--host", "127.0.0.1", "--port", str(port),
                  "--max-model-len", str(ctx)], base, str(p))
@@ -175,6 +355,16 @@ def local_command(backend: str, path: str, port: int, ctx: int, name: str) -> tu
         binary = which("ollama") or "ollama"
         return [binary, "create", name, "-f", str(modelfile)], "http://127.0.0.1:11434/v1", name
     raise ValueError(f"unknown backend {backend}")
+
+
+class _SmokeFailed(Exception):
+    pass
+
+
+class IncompatibleModel(ValueError):
+    def __init__(self, msg: str, suggested: str | None = None):
+        super().__init__(msg)
+        self.suggested = suggested
 
 
 class EndpointRegistry:
@@ -263,13 +453,28 @@ class EndpointRegistry:
         self._watch(ep)
         return ep
 
-    def launch_local(self, path: str, backend: str, system_kind: str, port: int | None = None, ctx: int = 8192) -> Endpoint:
+    def launch_local(self, path: str, backend: str, system_kind: str, port: int | None = None, ctx: int = 8192,
+                     force: bool = False) -> Endpoint:
+        """Start a local server. Refuses engine/model pairs known not to work (e.g. an embedding model on mlx-lm)
+        unless force=True."""
+        try:
+            info = modelinfo.inspect_local(path, system_kind)
+        except ValueError:
+            info = None
         backend = backend if backend and backend != "auto" else detect_backend(path, system_kind)
+        task = (info or {}).get("task", "chat")
+        verdict = (info or {}).get("engines", {}).get(backend)
+        if verdict and verdict["ok"] is False and not force:
+            alt = (info or {}).get("recommended")
+            raise IncompatibleModel(f"{BACKENDS[backend]['label']} can't run this {info['task_label'].lower()}: {verdict['why']}."
+                                    + (f" Use {BACKENDS[alt]['label']} instead." if alt else ""), alt)
+        task = task if backend == "tasks" or task == "embeddings" else "chat"
         port = port or free_port()
         name = re.sub(r"[^a-z0-9._-]", "-", Path(path).stem.lower())[:40] or "model"
-        cmd, base, model = local_command(backend, path, port, ctx, name)
+        cmd, base, model = local_command(backend, path, port, ctx, name, task)
         ep = Endpoint(id=uuid.uuid4().hex[:10], name=name, kind="local", base_url=base, model=model, backend=backend,
-                      source_path=str(Path(path).expanduser()), launch={"backend": backend, "ctx": ctx, "port": port})
+                      source_path=str(Path(path).expanduser()), launch={"backend": backend, "ctx": ctx, "port": port},
+                      task=task)
         job = self.jobs.start("serve", f"Serve {name} ({BACKENDS[backend]['label']})", cmd,
                               cwd=str(Path(path).expanduser().parent), meta={"endpoint": ep.id})
         ep.job_id = job.id
@@ -611,6 +816,31 @@ class EndpointRegistry:
         return parse_vllm_metrics(r.text)
 
     # ------------------------------------------------------------------ health
+    def _smoke(self, ep: Endpoint, headers: dict) -> bool:
+        """A real (tiny) request: a server can list models yet be unable to answer (e.g. its model failed to load)."""
+        if ep.kind not in ("local", "runpod") or ep.task == "speech":
+            return True
+        ep.detail = "loading the model and sending a test request…"
+        routes = {"embeddings": ("/embeddings", {"input": "hello"}),
+                  "reranker": ("/rerank", {"query": "hi", "documents": ["hello"]}),
+                  "classifier": ("/classify", {"input": "hello"})}
+        path, body = routes.get(ep.task, ("/chat/completions", {"model": ep.model or "default", "max_tokens": 1,
+                                                                 "messages": [{"role": "user", "content": "hi"}]}))
+        if ep.task == "embeddings" and ep.backend == "llamacpp":
+            body = {"input": "hello", "model": ep.model or "default"}
+        try:
+            r = httpx.post(f"{ep.base_url}{path}", json=body, headers=headers, timeout=httpx.Timeout(10, read=25))
+        except httpx.TimeoutException:
+            return False  # still loading (big models load lazily on the first request); try again
+        except httpx.HTTPError:
+            return False
+        if r.status_code == 200:
+            return True
+        if r.status_code in (400, 404, 422, 500, 501):
+            ep.status, ep.detail = "error", f"test request failed (HTTP {r.status_code}): {r.text[:200]}"
+            raise _SmokeFailed()
+        return False
+
     def _watch(self, ep: Endpoint) -> None:
         threading.Thread(target=self._health_loop, args=(ep,), daemon=True).start()
 
@@ -621,7 +851,10 @@ class EndpointRegistry:
             if ep.kind == "local" and ep.job_id:
                 job = self.jobs.jobs.get(ep.job_id)
                 if job and job.status != "running" and ep.backend != "ollama":
-                    ep.status, ep.detail = "error", f"server exited ({job.status}) - see logs"
+                    ep.status, ep.detail = "error", f"server exited ({job.status}): {explain_failure(job.lines, ep.task)}"
+                    return
+                if job and any(FATAL_LOG.search(line) for line in job.lines[-60:]):
+                    ep.status, ep.detail = "error", explain_failure(job.lines, ep.task)
                     return
                 if job and ep.backend == "ollama" and job.status == "failed":
                     ep.status, ep.detail = "error", "ollama create failed - is the Ollama app running?"
@@ -634,11 +867,19 @@ class EndpointRegistry:
                         raise httpx.HTTPError("model not imported yet")
                     if ids and ep.backend != "ollama":
                         ep.model = ids[0]
+                    if not self._smoke(ep, headers):
+                        time.sleep(2)
+                        continue
                     ep.status, ep.detail = "ready", ep.detail if ep.kind == "runpod" else ""
                     ep.ready_at = ep.ready_at or time.time()
                     if ep.kind != "local":
                         self._save()
                     return
+            except _SmokeFailed:
+                job = self.jobs.jobs.get(ep.job_id) if ep.job_id else None
+                if job:
+                    ep.detail = explain_failure(job.lines, ep.task) + f" · {ep.detail}"
+                return
             except (httpx.HTTPError, ValueError):
                 pass
             time.sleep(3 if ep.kind == "local" else 10)

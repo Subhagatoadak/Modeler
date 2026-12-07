@@ -19,7 +19,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, agents, bench, capacity, cloudrun, deploy, distill, gemini, helper, library, quality, quantize, runpod, updater
+from . import __version__, agents, bench, capacity, cloudrun, deploy, distill, gemini, helper, modelinfo, library, quality, quantize, runpod, updater
 from .config import Settings
 from .downloader import DownloadManager, FileItem, filename_from_url, is_online
 from .hf import HFClient, parse_repo
@@ -667,8 +667,10 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
         try:
             ep = state.endpoints.launch_local(
                 body["path"], body.get("backend", "auto"), state.system().get("kind", "cpu"),
-                int(body["port"]) if body.get("port") else None, int(body.get("ctx") or 8192),
+                int(body["port"]) if body.get("port") else None, int(body.get("ctx") or 8192), force=bool(body.get("force")),
             )
+        except deploy.IncompatibleModel as exc:
+            raise HTTPException(409, detail={"msg": str(exc), "suggested": exc.suggested, "code": "incompatible"})
         except (ValueError, KeyError, RuntimeError) as exc:
             _err(422, str(exc))
         return ep.public()
@@ -727,6 +729,86 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
                 yield f"data: {json.dumps({'error': str(exc) or type(exc).__name__})}\n\n"
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+    # ------------------------------------------------------------ model insight: will it work here, and how to use it
+    def _insight(body: dict) -> dict:
+        kind = state.system().get("kind", "cpu")
+        if body.get("path"):
+            info = modelinfo.inspect_local(body["path"], kind)
+        elif body.get("repo"):
+            repo, _ = parse_repo(body["repo"])
+            hf = state.hf()
+            mi = hf.model_info(repo)
+            files = hf.list_files(repo)
+            cfg_text = hf.get_text(repo, "config.json") if any(f["path"] == "config.json" for f in files) else None
+            info = modelinfo.inspect_repo(mi, files, json.loads(cfg_text) if cfg_text else None, kind)
+        else:
+            raise ValueError("choose a model")
+        if info["task"] in ("chat", "vision-chat"):
+            try:  # memory fit (LLMs only - the capacity model is about decoder weights + KV cache)
+                spec = _resolve_spec(state, {"path": body["path"]} if body.get("path") else {"repo": info["repo"]})
+                fit = capacity.local_fit(spec, capacity.UsageProfile.from_dict({}), state.system())
+                rec = fit.get("recommended") or {}
+                info["params_b"] = spec.params_b
+                info["fit"] = {"fits": bool(rec), "precision": rec.get("label"), "need_gb": rec.get("need_gb"),
+                               "tps": rec.get("tps"), "usable_gb": fit.get("usable_gb"), "verdict": fit.get("verdict")}
+            except Exception:  # noqa: BLE001 - the insight is still useful without it
+                pass
+        return info
+
+    @app.post("/api/model/insight")
+    def model_insight(body: dict = Body(...)):
+        try:
+            return _insight(body)
+        except (ValueError, FileNotFoundError) as exc:
+            _err(422, str(exc))
+        except httpx.HTTPError as exc:
+            _err(502, f"Could not read the model from Hugging Face: {exc}")
+
+    @app.post("/api/model/tips")
+    def model_tips(body: dict = Body(...)):
+        key = f"{body.get('path') or body.get('repo')}|{state.system().get('kind')}|{__version__}"
+        cache = helper.load_tips()
+        if key in cache and not body.get("refresh"):
+            return {**cache[key], "cached": True}
+        try:
+            info = _insight(body)
+            readme = ""
+            if body.get("path"):
+                rp = Path(body["path"]).expanduser() / "README.md"
+                readme = rp.read_text(errors="replace")[:6000] if rp.is_file() else ""
+            elif info.get("repo"):
+                readme = state.hf().get_text(info["repo"], "README.md", limit=6000) or ""
+            res = helper.model_tips(state, info, readme, body.get("provider"))
+        except helper.HelperError as exc:
+            _err(400, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            _err(422, str(exc))
+        except httpx.HTTPError as exc:
+            _err(502, f"Could not read the model: {exc}")
+        cache[key] = res
+        helper.save_tips(cache)
+        return res
+
+    @app.post("/api/endpoints/{ep_id}/try")
+    def endpoint_try(ep_id: str, body: dict = Body(...)):
+        """Call a non-chat route (embeddings / rerank / classify) of an endpoint from the UI."""
+        route = body.get("route")
+        if route not in ("embeddings", "rerank", "classify"):
+            _err(422, "unsupported route")
+        try:
+            ep = state.endpoints.route(ep_id)
+        except (KeyError, RuntimeError) as exc:
+            _err(404, str(exc))
+        headers = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
+        payload = {**(body.get("payload") or {}), "model": ep.model or "default"}
+        try:
+            r = httpx.post(f"{ep.base_url}/{route}", json=payload, headers=headers, timeout=120)
+        except httpx.HTTPError as exc:
+            _err(502, f"{ep.name} did not answer: {exc}")
+        if r.status_code != 200:
+            _err(502, f"{ep.name}: HTTP {r.status_code} {r.text[:300]}")
+        return r.json()
 
     # ------------------------------------------------------------ AI helper (chatbot + Fix with AI)
     @app.get("/api/helper/providers")

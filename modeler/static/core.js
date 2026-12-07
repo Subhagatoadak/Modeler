@@ -19,7 +19,10 @@ export async function api(path, { method = "GET", body, raw = false } = {}) {
   if (!res.ok) {
     let msg = data?.detail ?? `HTTP ${res.status}`;
     if (Array.isArray(msg)) msg = msg.map((d) => d.msg || JSON.stringify(d)).join("; ");
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    const err = new Error(typeof msg === "string" ? msg : msg?.msg || JSON.stringify(msg));
+    err.status = res.status;
+    if (msg && typeof msg === "object" && !Array.isArray(msg)) err.data = msg;  // structured detail, e.g. {msg, suggested}
+    throw err;
   }
   return data;
 }
@@ -174,6 +177,7 @@ export async function copyText(text) {
 // ---------------------------------------------------------------- markdown
 function inline(s) {
   return s
+    .replace(/```(?:[\w-]+\s)?\s*([\s\S]+?)```/g, (_, c) => `<code>${c.trim()}</code>`)  // ```inline fences```
     .replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
@@ -185,13 +189,19 @@ export function md(text) {
   let out = "", i = 0;
   while (i < lines.length) {
     let line = lines[i];
-    const fence = line.match(/^```\s*([\w-]*)/);
-    if (fence) {
-      const buf = [];
+    // fenced code: allows indentation (inside lists) and code on the opening line ("```bash uv run …")
+    const fence = line.match(/^\s*```\s*([\w-]*)\s*(.*)$/);
+    if (fence && !(fence[2] && /```\s*$/.test(fence[2]))) {
+      const buf = fence[2] ? [fence[2]] : [];
       i++;
-      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+        const l = lines[i++];
+        if (/```\s*$/.test(l)) { buf.push(l.replace(/```\s*$/, "")); i--; lines[i] = "```"; continue; }
+        buf.push(l);
+      }
       i++;
-      const code = esc(buf.join("\n"));
+      const ind = line.match(/^\s*/)[0].length;
+      const code = esc(buf.map((l) => l.replace(new RegExp(`^\\s{0,${ind}}`), "")).join("\n"));
       out += `<pre data-lang="${esc(fence[1])}"><button class="btn sm ghost copy-btn" data-copy>${icon("copy")}</button><code>${code}</code></pre>`;
       continue;
     }
@@ -219,7 +229,7 @@ export function md(text) {
     if (line.startsWith(">")) { out += `<blockquote>${inline(esc(line.replace(/^>\s?/, "")))}</blockquote>`; i++; continue; }
     if (!line.trim()) { i++; continue; }
     const para = [];
-    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|```|\s*([-*]|\d+\.)\s|\|)/.test(lines[i])) para.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|\s*```|\s*([-*]|\d+\.)\s|\|)/.test(lines[i])) para.push(lines[i++]);
     if (!para.length) { para.push(lines[i++]); }
     out += `<p>${inline(esc(para.join(" ")))}</p>`;
   }

@@ -53,13 +53,39 @@ Common deployment problems and fixes:
 - llama.cpp server needs llama-server on PATH (brew install llama.cpp) and a .gguf file.
 - Ollama needs the Ollama app running.
 - Port already in use: relaunch (a free port is picked automatically).
+- Not every model is a chat model. mlx-lm / llama.cpp chat / vLLM chat only run text-generation LLMs. Embedding models
+  (BERT, MiniLM, BGE, E5, nomic-embed, sentence-transformers), rerankers, classifiers, T5/BART, Whisper and many
+  vision-language models run with Modeler's **Task server** engine (Deploy → Engine → Task server, picked automatically):
+  /v1/embeddings, /v1/rerank, /v1/classify, /v1/audio/transcriptions, or /v1/chat/completions for T5/BART/vision.
+  "Model type bert not supported" from mlx-lm means an embedding model was launched on the chat engine.
+  Image-generation (diffusion) models are not served by Modeler.
+- Every model card in Discover and Library shows "Will it work here?" with the right engine, and AI tips.
 - Downloads: disk full → free space or change the download folder; 401/403 → HF token; network errors resume by themselves.
+"""
+
+TIPS_SYSTEM = """\
+You are Modeler's model advisor. Given facts about one model and the user's machine, write short, practical tips in
+Markdown with exactly these sections:
+### Will it work here?
+One line verdict starting with ✅, ⚠️ or ❌, then 1-2 sentences why (task type, engine support, memory).
+### Best way to run it in Modeler
+Numbered steps using Modeler's pages and engines (MLX server, llama.cpp server, vLLM, Ollama, Task server, RunPod).
+### How to use it
+What it is good for, then ONE short example request for its API route as a fenced code block on its own lines
+(curl or Python with the openai package, base URL http://127.0.0.1:PORT/v1).
+### Watch out for
+2-3 bullets (licence/gating, memory, context length, quality, quirks from the model card).
+Use only the facts given and well-known facts about the model family. Under 260 words. Never invent benchmark numbers.
+Write code ONLY in fenced blocks that start and end on their own lines.
+
+{guide}
 """
 
 CHAT_SYSTEM = """\
 You are the built-in assistant of Modeler. Help the user use the app and fix problems with downloading, planning,
 quantizing, distilling and deploying models. Be concrete and brief: short paragraphs or bullet lists, exact settings,
-values and shell commands. Refer to app pages as Markdown links like [Deploy](#/deploy). Use the live app snapshot
+values and shell commands (code ONLY in fenced blocks that start and end on their own lines). Refer to app pages
+as Markdown links like [Deploy](#/deploy). Use the live app snapshot
 below; if information is missing, say what to check. Never ask for or repeat API keys.
 
 {guide}
@@ -99,6 +125,34 @@ SECRET_RE = re.compile(r"(hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|rpa_[A-Za-z0
 
 class HelperError(RuntimeError):
     pass
+
+
+def _tips_path():
+    from .config import app_dir
+    return app_dir() / "model_tips.json"
+
+
+def load_tips() -> dict:
+    try:
+        return json.loads(_tips_path().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_tips(cache: dict) -> None:
+    items = sorted(cache.items(), key=lambda kv: kv[1].get("t", 0))[-300:]  # keep the newest 300
+    _tips_path().write_text(json.dumps(dict(items)))
+
+
+def model_tips(state, info: dict, readme: str = "", provider: str | None = None) -> dict:
+    """AI-written "will it work / how to run / how to use" tips for one model on this machine."""
+    facts = {"model": {k: v for k, v in info.items() if k not in ("tips",)}, "rule_based_tips": info.get("tips"),
+             "machine": state.system_summary()}
+    user = ("Facts:\n```json\n" + redact(json.dumps(facts, indent=1, default=str))[:20_000] + "\n```\n\n"
+            + (f"Model card excerpt:\n```\n{redact(readme)[:6000]}\n```" if readme else "(no model card)"))
+    prov = resolve(state, provider)
+    text = complete(state, prov, TIPS_SYSTEM.format(guide=APP_GUIDE), [{"role": "user", "content": user}])
+    return {"markdown": text.strip(), "provider": prov, "t": time.time()}
 
 
 def redact(text: str) -> str:
