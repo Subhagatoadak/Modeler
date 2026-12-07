@@ -52,6 +52,76 @@ def generate(api_key: str, prompt: str, model: str = "gemini-2.5-flash", system:
     return "".join(p.get("text", "") for p in parts).strip()
 
 
+def _contents(messages: list[dict]) -> list[dict]:
+    """OpenAI-style [{"role": "user"|"assistant", "content"}] → Gemini contents (consecutive roles merged)."""
+    out: list[dict] = []
+    for m in messages:
+        role = "model" if m.get("role") == "assistant" else "user"
+        text = str(m.get("content") or "")
+        if out and out[-1]["role"] == role:
+            out[-1]["parts"][0]["text"] += "\n\n" + text
+        else:
+            out.append({"role": role, "parts": [{"text": text}]})
+    return out
+
+
+def _error(r: httpx.Response) -> GeminiError:
+    try:
+        msg = r.json().get("error", {}).get("message", r.text)
+    except ValueError:
+        msg = r.text
+    return GeminiError(f"Gemini API error {r.status_code}: {msg[:400]}")
+
+
+def chat(api_key: str, messages: list[dict], model: str = "gemini-2.5-flash", system: str = SYSTEM,
+         json_mode: bool = False, timeout: float = 120) -> str:
+    """One multi-turn completion. json_mode asks Gemini for a bare JSON object."""
+    if not api_key:
+        raise GeminiError("Add a Gemini API key in Settings (get one at aistudio.google.com/apikey).")
+    cfg: dict = {"temperature": 0.2 if json_mode else 0.4}
+    if json_mode:
+        cfg["responseMimeType"] = "application/json"
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": _contents(messages), "generationConfig": cfg}
+    try:
+        r = httpx.post(API.format(model=model), json=body, headers={"x-goog-api-key": api_key}, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise GeminiError(f"Could not reach Gemini: {exc}") from exc
+    if r.status_code != 200:
+        raise _error(r)
+    try:
+        return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
+    except (KeyError, IndexError, ValueError):
+        raise GeminiError(f"Gemini returned no content: {r.text[:400]}")
+
+
+def stream_chat(api_key: str, messages: list[dict], model: str = "gemini-2.5-flash", system: str = SYSTEM,
+                timeout: float = 120):
+    """Yield text pieces as Gemini writes them."""
+    if not api_key:
+        raise GeminiError("Add a Gemini API key in Settings (get one at aistudio.google.com/apikey).")
+    url = API.format(model=model).replace(":generateContent", ":streamGenerateContent") + "?alt=sse"
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": _contents(messages),
+            "generationConfig": {"temperature": 0.4}}
+    try:
+        with httpx.stream("POST", url, json=body, headers={"x-goog-api-key": api_key},
+                          timeout=httpx.Timeout(15, read=timeout)) as r:
+            if r.status_code != 200:
+                r.read()
+                raise _error(r)
+            for line in r.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    parts = json.loads(line[5:])["candidates"][0]["content"]["parts"]
+                except (ValueError, KeyError, IndexError):
+                    continue
+                text = "".join(p.get("text", "") for p in parts)
+                if text:
+                    yield text
+    except httpx.HTTPError as exc:
+        raise GeminiError(f"Could not reach Gemini: {exc}") from exc
+
+
 def gather_local_context(path: str | Path, max_chars: int = 70_000) -> str:
     root = Path(path).expanduser()
     if root.is_file():

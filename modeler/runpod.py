@@ -88,6 +88,10 @@ def list_pods(api_key: str) -> list[dict]:
     return _check(httpx.get(f"{REST}/pods", headers=_headers(api_key), timeout=30))
 
 
+def get_pod(api_key: str, pod_id: str) -> dict:
+    return _check(httpx.get(f"{REST}/pods/{pod_id}", headers=_headers(api_key), timeout=30))
+
+
 def terminate_pod(api_key: str, pod_id: str) -> None:
     _check(httpx.delete(f"{REST}/pods/{pod_id}", headers=_headers(api_key), timeout=30))
 

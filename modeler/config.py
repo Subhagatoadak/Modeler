@@ -47,6 +47,11 @@ DEFAULTS: dict[str, Any] = {
     # downloads
     "parallel_connections": 4,  # connections per large file
     "reuse_hf_cache": True,  # link files already in the Hugging Face cache instead of downloading
+    # AI helper (chatbot + "Fix with AI")
+    "helper_provider": "auto",  # auto | gemini | endpoint:<id>
+    # appearance
+    "ui_mode": "light",  # light | dark | auto (follow macOS)
+    "ui_palette": "vivid",  # vivid (a colour per section) | aurora | sunset | ocean | forest
 }
 
 

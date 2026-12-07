@@ -1,8 +1,9 @@
 import {
   api, TOKEN, $, $$, esc, icon, toast, toastErr, openModal, confirmModal, openDrawer, bindPicker, pickPath, copyText,
-  fmtBytes, fmtGB, fmtNum, fmtDur, ago, money, md, wireMarkdown, consoleHTML, attachConsole,
+  fmtBytes, fmtGB, fmtNum, fmtDur, ago, money, md, wireMarkdown, consoleHTML, attachConsole, askAI,
 } from "./core.js";
 import { renderDesigner } from "./pipeline.js";
+import { initHelper } from "./helper.js";
 
 // ======================================================================= state
 const S = { system: null, settings: null, library: [], handoff: null, timers: [], cleanups: [] };
@@ -32,6 +33,49 @@ const NAV = [
   { group: "" },
   { id: "settings", label: "Settings", icon: "settings", sub: "Keys, folders, tools and updates" },
 ];
+
+// A deployment needs help when it failed, or a pod is still not up long after launch.
+function needsHelp(e) {
+  if (e.status === "error" || (e.replicas || []).some((m) => m.status === "error")) return true;
+  const mins = (Date.now() / 1000 - (e.created || 0)) / 60;
+  return e.status === "starting" && mins > (e.kind === "local" ? 5 : 25);
+}
+
+// ======================================================================= theme
+// Each section has its own colour pair (RGB triples) in the "vivid" palette.
+const SECTION = {
+  home: ["124,58,237", "236,72,153"], discover: ["2,132,199", "6,182,212"], downloads: ["37,99,235", "14,165,233"],
+  library: ["5,150,105", "20,184,166"], analyze: ["217,119,6", "234,88,12"], assistant: ["219,39,119", "147,51,234"],
+  quantize: ["234,88,12", "225,29,72"], designer: ["147,51,234", "79,70,229"], deploy: ["225,29,72", "249,115,22"],
+  playground: ["13,148,136", "101,163,13"], settings: ["71,85,105", "99,102,241"],
+};
+const PALETTES = {
+  vivid: { label: "Vivid", hint: "a colour per section" }, aurora: { label: "Aurora", c: ["124,58,237", "6,182,212"] },
+  sunset: { label: "Sunset", c: ["234,88,12", "219,39,119"] }, ocean: { label: "Ocean", c: ["37,99,235", "13,148,136"] },
+  forest: { label: "Forest", c: ["5,150,105", "101,163,13"] },
+};
+const darkMQ = matchMedia("(prefers-color-scheme: dark)");
+function uiPrefs() {
+  try { return { mode: "light", palette: "vivid", ...JSON.parse(localStorage.getItem("modeler-ui") || "{}") }; } catch { return { mode: "light", palette: "vivid" }; }
+}
+function applyTheme(page = S.page || "home") {
+  const t = uiPrefs();
+  const html = document.documentElement;
+  html.dataset.mode = t.mode === "auto" ? (darkMQ.matches ? "dark" : "light") : t.mode;
+  const [a1, a2] = PALETTES[t.palette]?.c || SECTION[page] || SECTION.home;
+  html.style.setProperty("--a1", a1); html.style.setProperty("--a2", a2);
+  $$("#nav a").forEach((a) => {
+    const c = PALETTES[t.palette]?.c || SECTION[a.dataset.v] || SECTION.home;
+    a.style.setProperty("--a1", c[0]); a.style.setProperty("--a2", c[1]);
+  });
+}
+function setUiPrefs(patch, save = true) {
+  const t = { ...uiPrefs(), ...patch };
+  localStorage.setItem("modeler-ui", JSON.stringify(t));
+  applyTheme();
+  if (save) api("/api/settings", { method: "POST", body: { ui_mode: t.mode, ui_palette: t.palette } }).catch(() => {});
+}
+darkMQ.addEventListener?.("change", () => applyTheme());
 
 // ======================================================================= shared bits
 function statusPill(status) {
@@ -319,7 +363,7 @@ async function viewDownloads(root, ctx) {
     try { jobs = await api("/api/downloads"); } catch { return; }
     const waiting = jobs.some((j) => j.status === "waiting_network");
     $("#dlNet", root).innerHTML = waiting
-      ? `<div class="card mb" style="border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.06)"><div class="row">${icon("wifi")}<div><b>Connection lost.</b> <span class="muted">Downloads are parked and will resume automatically when the network is back. Partial files are kept.</span></div></div></div>` : "";
+      ? `<div class="card mb" style="border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.08)"><div class="row">${icon("wifi")}<div><b>Connection lost.</b> <span class="muted">Downloads are parked and will resume automatically when the network is back. Partial files are kept.</span></div></div></div>` : "";
     const list = $("#dlList", root);
     if (!jobs.length) { list.innerHTML = empty("download", "No downloads yet", "Find a model in Discover, or paste a direct link.", `<button class="btn primary" id="e1">${icon("search")} Discover models</button>`); $("#e1", list)?.addEventListener("click", () => go("discover")); return; }
     list.innerHTML = jobs.map((j) => {
@@ -343,6 +387,7 @@ async function viewDownloads(root, ctx) {
         </div>
         <div class="row">
           ${running ? `<button class="btn icon" data-a="pause" title="Pause">${icon("pause")}</button>` : ""}
+          ${j.status === "error" ? `<button class="btn sm ai" data-a="ai">${icon("sparkles")} Fix with AI</button>` : ""}
           ${["paused", "error", "cancelled"].includes(j.status) ? `<button class="btn icon" data-a="resume" title="Resume">${icon("play")}</button>` : ""}
           ${running || j.status === "paused" ? `<button class="btn icon danger" data-a="cancel" title="Cancel">${icon("x")}</button>` : ""}
           ${j.status === "completed" ? `<button class="btn sm" data-a="use">${icon("sparkles")} Use</button>` : ""}
@@ -364,6 +409,7 @@ async function viewDownloads(root, ctx) {
         const a = b.dataset.a;
         try {
           if (a === "files") { open.has(id) ? open.delete(id) : open.add(id); card.classList.toggle("open"); return; }
+          if (a === "ai") return askAI({ kind: "download", id, title: job.name, onFixed: render });
           if (a === "reveal") return api("/api/reveal", { method: "POST", body: { path: job.dest_dir } });
           if (a === "use") return openUseMenu({ path: job.dest_dir, repo: job.repo, name: job.name });
           if (a === "remove") {
@@ -412,8 +458,8 @@ async function viewLibrary(root, ctx) {
     const drives = (disk?.drives || []).map((d) => {
       const used = d.total - d.free, pctModels = (100 * d.models_bytes) / d.total, pctOther = (100 * (used - d.models_bytes)) / d.total;
       return `<div class="grow" style="min-width:260px"><div class="row between small"><span class="mono ellipsis dim">${esc(d.roots.join(", "))}</span><span><b>${fmtBytes(d.free)}</b> free of ${fmtBytes(d.total)}</span></div>
-        <div class="membar mt-s" style="height:12px"><i style="width:${pctModels}%;background:#8b5cf6"></i><i style="width:${Math.max(0, pctOther)}%;background:#3a3f5c"></i></div>
-        <div class="legend"><span style="--c:#8b5cf6">Models ${fmtBytes(d.models_bytes)}</span><span style="--c:#3a3f5c">Everything else ${fmtBytes(Math.max(0, used - d.models_bytes))}</span><span style="--c:rgba(255,255,255,.08)">Free ${fmtBytes(d.free)}</span></div></div>`;
+        <div class="membar mt-s" style="height:12px"><i style="width:${pctModels}%;background:#8b5cf6"></i><i style="width:${Math.max(0, pctOther)}%;background:var(--track2)"></i></div>
+        <div class="legend"><span style="--c:#8b5cf6">Models ${fmtBytes(d.models_bytes)}</span><span style="--c:var(--track2)">Everything else ${fmtBytes(Math.max(0, used - d.models_bytes))}</span><span style="--c:var(--track)">Free ${fmtBytes(d.free)}</span></div></div>`;
     }).join("");
     root.innerHTML = `${disk ? `<div class="card mb"><div class="row between"><h3>${icon("disk")} Disk usage</h3><span class="muted small">${disk.count} models · ${fmtBytes(disk.models_bytes)}</span></div><div class="row mt-s" style="gap:28px;align-items:flex-start">${drives}</div></div>` : ""}
     <div class="grid auto">${items.map((m, i) => `
@@ -566,7 +612,7 @@ function scalingCard(sc) {
     </tbody></table></div>` : ""}
     <div class="dim small mt">COST AS USERS GROW</div>
     <div class="table-wrap mt-s"><table><thead><tr><th>Concurrent users</th><th>Replicas</th><th>GPUs</th><th>$/hr</th><th>Monthly</th><th style="width:30%"></th></tr></thead><tbody>
-      ${sc.curve.map((r) => `<tr ${r.current ? 'style="background:rgba(139,92,246,.12)"' : ""}><td><b>${fmtNum(r.users)}</b>${r.current ? ' <span class="pill violet">you</span>' : ""}</td><td>${r.replicas}</td><td>${r.gpus}</td><td>${money(r.price_hr)}</td><td>${money(r.monthly_cost)}</td>
+      ${sc.curve.map((r) => `<tr ${r.current ? 'style="background:rgba(var(--a1),.12)"' : ""}><td><b>${fmtNum(r.users)}</b>${r.current ? ' <span class="pill violet">you</span>' : ""}</td><td>${r.replicas}</td><td>${r.gpus}</td><td>${money(r.price_hr)}</td><td>${money(r.monthly_cost)}</td>
         <td><div class="membar"><i style="width:${Math.max(2, (100 * r.price_hr) / maxCost)}%;background:linear-gradient(90deg,#8b5cf6,#22d3ee)"></i></div></td></tr>`).join("")}
     </tbody></table></div>
   </div>`;
@@ -576,7 +622,7 @@ function fitTable(local) {
   if (!local?.rows?.length) return "";
   const max = Math.max(...local.rows.map((r) => r.need_gb), local.usable_gb);
   return `<div class="table-wrap"><table><thead><tr><th>Precision</th><th>Memory needed</th><th class="bar-cell"></th><th>Fits?</th><th>Speed</th><th>Quality</th></tr></thead><tbody>
-    ${local.rows.map((r) => `<tr class="fitrow" style="${local.recommended?.precision === r.precision ? "background:rgba(139,92,246,.1)" : ""}">
+    ${local.rows.map((r) => `<tr class="fitrow" style="${local.recommended?.precision === r.precision ? "background:rgba(var(--a1),.1)" : ""}">
       <td>${esc(r.label)} ${local.recommended?.precision === r.precision ? '<span class="pill violet">best</span>' : ""}</td><td>${fmtGB(r.need_gb)}</td>
       <td class="bar-cell"><div class="progress thin ${r.fits ? "done" : "err"}"><i style="width:${(100 * r.need_gb) / max}%"></i></div></td>
       <td>${r.fits ? '<span class="pill green">fits</span>' : '<span class="pill red">too big</span>'}</td>
@@ -586,7 +632,7 @@ function fitTable(local) {
 
 async function renderRunHere(box, h) {
   box.innerHTML = `
-    <div class="grid" style="grid-template-columns: 380px 1fr; align-items:start">
+    <div class="grid" data-split="380" style="; align-items:start">
       <div class="card glow col" style="gap:14px">
         <h3>Quick analysis with Gemini</h3>
         <div class="desc" style="margin:0">Reads the model's config and code, checks it against your hardware, and tells you exactly what to change, then hands the job to Claude Code, Codex or Gemini CLI.</div>
@@ -721,7 +767,7 @@ async function viewAssistant(root) {
   const [agents, settings, jobs] = await Promise.all([api("/api/agents"), api("/api/settings"), api("/api/jobs?kind=agent")]);
   const def = agents.find((a) => a.id === settings.default_agent && a.installed) || agents.find((a) => a.installed) || agents[0];
   root.innerHTML = `
-    <div class="grid" style="grid-template-columns: 420px 1fr; align-items:start">
+    <div class="grid" data-split="420" style="; align-items:start">
       <div class="col" style="gap:18px">
         <div class="card glow col" style="gap:14px">
           <h3>Coding agent</h3>
@@ -835,7 +881,7 @@ async function viewQuantize(root) {
   const [methods, sys] = await Promise.all([api("/api/quantize/methods"), api("/api/system")]);
   let method = sys.kind === "apple" ? "mlx" : sys.kind === "cuda" ? "awq" : "gguf";
   root.innerHTML = `
-    <div class="grid" style="grid-template-columns: 1fr 1fr; align-items:start">
+    <div class="grid" data-split="2" style="; align-items:start">
       <div class="col" style="gap:18px">
         <div class="card glow col" style="gap:14px">
           <h3>Source model</h3>
@@ -1023,13 +1069,17 @@ async function viewDeploy(root) {
       ${e.detail ? `<div class="small dim mt-s">${esc(e.detail)}</div>` : ""}
       ${e.kind === "group" ? `<div class="chips mt-s">${(e.replicas || []).map((m) => `<span class="pill ${m.status === "ready" ? "green" : m.status === "failed" ? "red" : "amber"}" title="${esc(m.base_url)}">${esc(m.name)}</span>`).join("")}</div>` : ""}
       ${paid(e) ? deployControls(e) : ""}
-      <div class="row mt"><button class="btn sm primary" data-chat="${e.id}" ${e.status !== "ready" ? "disabled" : ""}>${icon("chat")} Chat</button>
+      ${needsHelp(e) ? `<div class="row mt-s" style="padding:10px 12px;border-radius:12px;background:rgba(239,68,68,.07);border:1px solid rgba(239,68,68,.25)">
+        <span class="small grow">${e.status === "error" ? "This deployment failed." : "Still starting after a long time."} Let AI read the logs and fix it.</span>
+        <button class="btn sm ai" data-fix="${e.id}" data-name="${esc(e.name)}">${icon("sparkles")} Fix with AI</button></div>` : ""}
+      <div class="row mt wrap"><button class="btn sm primary" data-chat="${e.id}" ${e.status !== "ready" ? "disabled" : ""}>${icon("chat")} Chat</button>
         <button class="btn sm" data-bench="${e.id}" ${e.status !== "ready" ? "disabled" : ""} title="Measure real speed under load">${icon("gauge")} Speed test</button>
         ${e.job_id ? `<button class="btn sm" data-log="${e.job_id}">${icon("file")} Logs</button>` : ""}
         <button class="btn sm" data-cp="${esc(e.base_url)}">${icon("copy")}</button><div class="grow"></div>
         <button class="btn sm danger" data-stop="${e.id}" data-kind="${e.kind}">${icon("stop")} ${e.kind === "runpod" || e.kind === "group" ? "Terminate" : e.kind === "local" ? "Stop" : "Remove"}</button></div>
     </div>`).join("") || `<div style="grid-column:1/-1" class="card">${empty("rocket", "Nothing deployed yet", "Launch a model locally or on RunPod; it shows up here with a one-click chat.")}</div>`;
     $$("[data-chat]", box).forEach((b) => (b.onclick = () => go("playground", { endpoint: b.dataset.chat })));
+    $$("[data-fix]", box).forEach((b) => (b.onclick = () => askAI({ kind: "endpoint", id: b.dataset.fix, title: b.dataset.name, onFixed: renderEps })));
     const byId = Object.fromEntries(eps.map((e) => [e.id, e]));
     $$("[data-bench]", box).forEach((b) => (b.onclick = () => openSpeedTest(byId[b.dataset.bench])));
     $$("[data-scale]", box).forEach((b) => (b.onclick = async () => {
@@ -1339,6 +1389,13 @@ async function viewSettings(root) {
         </div>
       </div>
       <div class="col" style="gap:18px">
+        <div class="card col glow" style="gap:14px"><h3>${icon("palette")} Appearance</h3>
+          <div class="tabs" id="sMode">${[["light", "sun", "Light"], ["dark", "moon", "Dark"], ["auto", "settings", "Match macOS"]].map(([m, ic, l]) => `<button data-mode="${m}" class="${uiPrefs().mode === m ? "on" : ""}">${icon(ic)} ${l}</button>`).join("")}</div>
+          <div class="swatches" id="sPal">${Object.entries(PALETTES).map(([k, p]) => {
+            const bg = p.c ? `linear-gradient(120deg, rgb(${p.c[0]}), rgb(${p.c[1]}))` : `linear-gradient(90deg, ${["home", "discover", "library", "analyze", "quantize", "deploy", "playground"].map((x, i, arr) => `rgb(${SECTION[x][0]}) ${(100 * i) / (arr.length - 1)}%`).join(", ")})`;
+            return `<div class="swatch ${uiPrefs().palette === k ? "on" : ""}" data-pal="${k}"><i style="background:${bg}"></i>${p.label}${p.hint ? `<div class="dim small" style="font-weight:500">${p.hint}</div>` : ""}</div>`;
+          }).join("")}</div>
+        </div>
         <div class="card col" style="gap:14px"><h3>${icon("download")} Downloads</h3>
           <label class="field">Default download folder<div class="input-group"><input data-k="download_dir" id="sDir" value="${esc(s.download_dir)}"><button class="btn" id="sDirPick">${icon("folder")}</button></div></label>
           <div class="grid g2"><label class="field">Parallel downloads<input type="number" min="1" max="8" data-k="max_concurrent_downloads" value="${s.max_concurrent_downloads}"></label>
@@ -1372,6 +1429,14 @@ async function viewSettings(root) {
     </div>
     <div class="row mt" style="justify-content:flex-end"><button class="btn primary lg" id="sSave">${icon("check")} Save settings</button></div>`;
   bindPicker($("#sDirPick", root), $("#sDir", root));
+  $$("#sMode [data-mode]", root).forEach((b) => (b.onclick = () => {
+    setUiPrefs({ mode: b.dataset.mode });
+    $$("#sMode [data-mode]", root).forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  $$("#sPal [data-pal]", root).forEach((b) => (b.onclick = () => {
+    setUiPrefs({ palette: b.dataset.pal });
+    $$("#sPal [data-pal]", root).forEach((x) => x.classList.toggle("on", x === b));
+  }));
   bindPicker($("#sLlPick", root), $("#sLl", root));
   bindPicker($("#sUpPick", root), $("#sUp", root));
   const cleared = new Set();
@@ -1406,7 +1471,7 @@ async function checkUpdates(force = false) {
       if (!ok) return;
       try {
         await api("/api/update/install", { method: "POST" });
-        document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:#9aa0c3;font:16px -apple-system"><div style="text-align:center"><div class="spinner" style="width:36px;height:36px"></div><p>Installing v${esc(r.latest)} - Modeler will reopen in a moment…</p></div></div>`;
+        document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:var(--muted);font:16px -apple-system"><div style="text-align:center"><div class="spinner" style="width:36px;height:36px"></div><p>Installing v${esc(r.latest)} - Modeler will reopen in a moment…</p></div></div>`;
       } catch (e) { toastErr(e); }
     };
   } else if (r.remote) {
@@ -1463,6 +1528,9 @@ async function route() {
   const nav = NAV.find((n) => n.id === view);
   $("#title").textContent = nav.label;
   $("#subtitle").textContent = nav.sub;
+  $("#pageIc").innerHTML = icon(nav.icon);
+  S.page = view;
+  applyTheme(view);
   $("#topActions").innerHTML = "";
   $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.v === view));
   const root = $("#view");
@@ -1477,13 +1545,21 @@ async function route() {
 async function boot() {
   $("#nav").innerHTML = NAV.map((n) => n.group !== undefined
     ? (n.group ? `<div class="nav-label">${n.group}</div>` : '<div style="height:12px"></div>')
-    : `<a href="#/${n.id}" data-v="${n.id}">${icon(n.icon)}<span>${n.label}</span>${n.id === "downloads" ? '<span class="count" style="display:none">0</span>' : ""}</a>`).join("");
+    : `<a href="#/${n.id}" data-v="${n.id}"><span class="ni">${icon(n.icon)}</span><span>${n.label}</span>${n.id === "downloads" ? '<span class="count" style="display:none">0</span>' : ""}</a>`).join("");
   try {
     [S.system, S.settings] = await Promise.all([api("/api/system"), api("/api/settings")]);
   } catch (e) {
     $("#view").innerHTML = `<div class="card">${empty("lock", "Can't reach the Modeler backend", esc(e.message) + "<br>Restart the app.")}</div>`;
     return;
   }
+  if (S.settings.ui_mode && !localStorage.getItem("modeler-ui")) setUiPrefs({ mode: S.settings.ui_mode, palette: S.settings.ui_palette || "vivid" }, false);
+  applyTheme();
+  document.addEventListener("pointermove", (e) => {  // soft spotlight that follows the pointer over cards
+    const c = e.target.closest?.(".card"); if (!c) return;
+    const r = c.getBoundingClientRect();
+    c.style.setProperty("--mx", `${e.clientX - r.left}px`); c.style.setProperty("--my", `${e.clientY - r.top}px`);
+  }, { passive: true });
+  initHelper({ api, go, page: () => S.page || "home" });
   window.addEventListener("hashchange", route);
   route();
   updateNetwork(); updateSidebar(); checkUpdates();
