@@ -104,7 +104,14 @@ const P = {
   external: '<path d="M14 3h7v7"/><path d="M10 14L21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   update: '<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/>',
+  bot: '<rect x="4" y="8" width="16" height="12" rx="4"/><path d="M12 4v4M9 14h.01M15 14h.01M2 13v2M22 13v2"/><circle cx="12" cy="3" r="1"/>',
+  palette: '<circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2a10 10 0 0 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A5.6 5.6 0 0 0 22 10c0-4.4-4.5-8-10-8z"/>',
 };
+
+/** Ask the AI helper (helper.js) to diagnose something: {kind: "job"|"endpoint"|"download", id, title}. */
+export function askAI(detail) { window.dispatchEvent(new CustomEvent("modeler:ai", { detail })); }
 export const icon = (name, cls = "") =>
   `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${P[name] || ""}</svg>`;
 
@@ -170,7 +177,8 @@ function inline(s) {
     .replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\[([^\]]+)\]\((#\/[\w-]+)\)/g, '<a href="$2">$1</a>');  // in-app page links
 }
 export function md(text) {
   const lines = String(text || "").split("\n");
@@ -234,6 +242,7 @@ function classify(line) {
 export function consoleHTML(title = "Output") {
   return `<div class="console"><div class="console-head"><span class="lights"><i></i><i></i><i></i></span>
     <b class="grow ellipsis" data-title>${esc(title)}</b><span data-status></span>
+    <button class="btn sm ai" data-askai style="display:none">${icon("sparkles")} Fix with AI</button>
     <button class="btn sm ghost" data-cancel style="display:none">${icon("stop")} Stop</button>
     <button class="btn sm ghost" data-copylog>${icon("copy")}</button></div>
     <div class="console-body" data-body><span class="l-dim">Waiting for a job…</span></div></div>`;
@@ -272,7 +281,15 @@ export function attachConsole(root, jobId, { title, onDone } = {}) {
       }
       since = r.next;
       status.innerHTML = STATUS_PILL[r.status] || "";
-      if (r.status !== "running") { cancel.style.display = "none"; onDone?.(r.status); return; }
+      if (r.status !== "running") {
+        cancel.style.display = "none";
+        const ai = $("[data-askai]", root);
+        if (ai && r.status === "failed") {
+          ai.style.display = "";
+          ai.onclick = () => askAI({ kind: "job", id: jobId, title: $("[data-title]", root)?.textContent || "this job" });
+        }
+        onDone?.(r.status); return;
+      }
     } catch (e) { status.innerHTML = STATUS_PILL.failed; return; }
     setTimeout(tick, 600);
   };

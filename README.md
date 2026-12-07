@@ -16,6 +16,15 @@ A desktop studio for open-weight AI models: **download → analyse → plan → 
 | **Playground** | Streaming chat against any endpoint with tokens/sec and time-to-first-token, or **A/B**: the same prompt to two endpoints side by side, with votes. |
 | **Updater** | Checks an updates folder, and optionally a GitHub repo's releases, for a newer `Modeler-x.y.z.dmg` / `.AppImage`; downloads it (resumable) and installs it with one click. |
 
+## AI help, everywhere
+
+- **Ask AI** (bottom-right, or ⌘J): a chat assistant that sees your machine, downloads, deployments and recent jobs, and links you to the right page. It answers with Gemini, or with one of your own running endpoints if you prefer (pick it in the assistant's menu).
+- **Fix with AI**: shown on failed deployments, failed jobs (quantize, distill, RunPod jobs, local servers, quality checks) and failed downloads. It reads the logs and settings and returns the likely cause plus ranked fixes, some with a one-click action: relaunch with a smaller context, a quantized repo, another GPU or backend, retry a download, or open the page to fix a key. Paid relaunches always ask first. API keys and token-like strings are removed before anything is sent.
+
+## Appearance
+
+Light (default) or dark, or follow macOS - in Settings → Appearance. The **Vivid** palette gives every section its own colour; Aurora, Sunset, Ocean and Forest use one colour throughout. The layout adapts down to the smallest window size instead of scrolling sideways.
+
 ## Run from source
 
 ```bash

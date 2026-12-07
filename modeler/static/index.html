@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Modeler</title>
   <link rel="stylesheet" href="/static/app.css">
+  <script>
+    // paint the saved theme before the app loads (no dark/light flash)
+    try {
+      const t = JSON.parse(localStorage.getItem("modeler-ui") || "{}");
+      const mode = t.mode === "auto" ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : (t.mode || "light");
+      document.documentElement.dataset.mode = mode;
+    } catch { document.documentElement.dataset.mode = "light"; }
+  </script>
 </head>
 <body>
   <div class="aurora"><span></span><span></span><span></span></div>
@@ -20,7 +28,8 @@
     </aside>
     <main class="main" id="main">
       <header class="topbar">
-        <div><h1 id="title">Home</h1><div class="sub" id="subtitle"></div></div>
+        <div class="page-ic" id="pageIc"></div>
+        <div style="min-width:0"><h1 id="title">Home</h1><div class="sub ellipsis" id="subtitle"></div></div>
         <div class="spacer"></div>
         <div id="topActions" class="row"></div>
         <span id="netPill" class="pill"><span class="d"></span>…</span>
@@ -34,6 +43,8 @@
   <div class="modal-bg" id="modalBg"></div>
   <div class="modal" id="modal"></div>
   <div class="toasts" id="toasts"></div>
+  <div class="ai-panel" id="aiPanel"></div>
+  <button class="ai-fab" id="aiFab" title="Ask Modeler AI"><span class="bubble"></span></button>
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

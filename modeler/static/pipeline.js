@@ -178,7 +178,7 @@ export async function renderDesigner(root, ctx, { api, take, openCloudRun }) {
     const box = $("#issues", root);
     try {
       const r = await api("/api/distill/compile", { method: "POST", body: { pipeline: P, out_dir: outDir || undefined } });
-      if (box) box.innerHTML = [...r.errors.map((e) => `<div class="e">✖ ${esc(e)}</div>`), ...r.warnings.map((w) => `<div class="w">⚠ ${esc(w)}</div>`)].join("") || '<div class="w" style="background:rgba(52,211,153,.1);color:#a7f3d0">✔ Pipeline is valid</div>';
+      if (box) box.innerHTML = [...r.errors.map((e) => `<div class="e">✖ ${esc(e)}</div>`), ...r.warnings.map((w) => `<div class="w">⚠ ${esc(w)}</div>`)].join("") || '<div class="ok">✔ Pipeline is valid</div>';
       return r;
     } catch (e) { if (box) box.innerHTML = `<div class="e">${esc(e.message)}</div>`; return null; }
   }

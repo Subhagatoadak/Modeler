@@ -19,7 +19,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, agents, bench, capacity, cloudrun, deploy, distill, gemini, library, quality, quantize, runpod, updater
+from . import __version__, agents, bench, capacity, cloudrun, deploy, distill, gemini, helper, library, quality, quantize, runpod, updater
 from .config import Settings
 from .downloader import DownloadManager, FileItem, filename_from_url, is_online
 from .hf import HFClient, parse_repo
@@ -45,6 +45,9 @@ class AppState:
 
     def system(self) -> dict:
         return system_info(self.settings.get("download_dir"))
+
+    def system_summary(self) -> dict:
+        return summary_for_llm(self.system())
 
 
 def _err(status: int, msg: str):
@@ -724,6 +727,71 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
                 yield f"data: {json.dumps({'error': str(exc) or type(exc).__name__})}\n\n"
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+    # ------------------------------------------------------------ AI helper (chatbot + Fix with AI)
+    @app.get("/api/helper/providers")
+    def helper_providers():
+        provs = helper.providers(state)
+        try:
+            active = helper.resolve(state, None)
+        except helper.HelperError:
+            active = None
+        return {"providers": provs, "selected": state.settings.get("helper_provider"), "active": active}
+
+    @app.post("/api/helper/diagnose")
+    def helper_diagnose(body: dict = Body(...)):
+        try:
+            return helper.diagnose(state, body.get("kind", ""), body.get("id", ""), body.get("provider"), body.get("note", ""))
+        except helper.HelperError as exc:
+            _err(400, str(exc))
+
+    @app.post("/api/helper/chat")
+    def helper_chat(body: dict = Body(...)):
+        messages = [{"role": m.get("role"), "content": str(m.get("content", ""))[:8000]}
+                    for m in (body.get("messages") or [])[-30:] if m.get("role") in ("user", "assistant")]
+        if not messages or messages[-1]["role"] != "user":
+            _err(422, "send a message")
+        try:
+            provider = helper.resolve(state, body.get("provider"))
+        except helper.HelperError as exc:
+            _err(400, str(exc))
+        system = helper.chat_system(state, body.get("page", ""), body.get("focus"))
+
+        def events():
+            yield f"data: {json.dumps({'provider': provider})}\n\n"
+            try:
+                for piece in helper.stream(state, provider, system, messages):
+                    yield f"data: {json.dumps({'t': piece})}\n\n"
+            except helper.HelperError as exc:
+                yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    @app.post("/api/endpoints/{ep_id}/relaunch")
+    def endpoint_relaunch(ep_id: str, body: dict = Body(...)):
+        ep = _ep(ep_id)
+        profile = "endpoint_local" if ep.kind == "local" else "endpoint_runpod"
+        action = helper.validate_action({"type": "relaunch", "changes": body.get("changes") or {}}, profile)
+        if not action:
+            _err(422, "nothing valid to change")
+        changes = action["changes"]
+        gpu_price = None
+        if changes.get("gpu_id"):
+            g = next((g for g in capacity.load_gpus() if g.id == changes["gpu_id"]), None)
+            gpu_price = g.price_hr if g else None
+        try:
+            new = state.endpoints.relaunch(
+                ep_id, changes, runpod_key=state.settings.get("runpod_api_key"), hf_token=state.settings.get("hf_token"),
+                system_kind=state.system().get("kind", "cpu"), budget=float(state.settings.get("monthly_budget") or 0),
+                gpu_price=gpu_price)
+        except deploy.BudgetError as exc:
+            _err(409, str(exc))
+        except (ValueError, KeyError, RuntimeError) as exc:
+            _err(422, str(exc))
+        except (runpod.RunPodError, httpx.HTTPError) as exc:
+            _err(502, str(exc))
+        return new.public()
 
     # ------------------------------------------------------------ quality check
     @app.post("/api/quality")

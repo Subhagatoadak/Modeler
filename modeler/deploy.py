@@ -269,7 +269,7 @@ class EndpointRegistry:
         name = re.sub(r"[^a-z0-9._-]", "-", Path(path).stem.lower())[:40] or "model"
         cmd, base, model = local_command(backend, path, port, ctx, name)
         ep = Endpoint(id=uuid.uuid4().hex[:10], name=name, kind="local", base_url=base, model=model, backend=backend,
-                      source_path=str(Path(path).expanduser()))
+                      source_path=str(Path(path).expanduser()), launch={"backend": backend, "ctx": ctx, "port": port})
         job = self.jobs.start("serve", f"Serve {name} ({BACKENDS[backend]['label']})", cmd,
                               cwd=str(Path(path).expanduser().parent), meta={"endpoint": ep.id})
         ep.job_id = job.id
@@ -432,6 +432,35 @@ class EndpointRegistry:
         ep.status = "stopped"
         self.endpoints.pop(ep_id, None)
         self._save()
+
+    def relaunch(self, ep_id: str, changes: dict, *, runpod_key: str = "", hf_token: str = "", system_kind: str = "cpu",
+                 budget: float = 0.0, gpu_price: float | None = None) -> Endpoint:
+        """Stop an endpoint and start it again with some launch settings changed (used by "Fix with AI").
+
+        `gpu_price` is the per-GPU $/hr of the new GPU type (RunPod), used for spend tracking.
+        """
+        ep = self.get(ep_id)
+        if ep.kind == "local":
+            if not ep.source_path:
+                raise ValueError("this server was started before Modeler remembered its settings - launch it again from Deploy")
+            launch = {**{"backend": ep.backend, "ctx": 8192}, **(ep.launch or {}), **changes}
+            self.stop(ep_id, reason="relaunching with new settings")
+            return self.launch_local(ep.source_path, launch["backend"], system_kind, None, int(launch["ctx"]))
+        if ep.kind not in ("runpod", "group"):
+            raise ValueError("only local servers and RunPod deployments can be relaunched")
+        launch = {**ep.launch, **changes}
+        if not launch.get("model"):
+            raise ValueError("launch settings unknown - deploy it again from the Deploy page")
+        replicas = len(self.members_of(ep)) or 1
+        per_gpu = gpu_price if gpu_price else ((ep.launch.get("pod_price_hr") or 0) / max(1, ep.launch.get("gpu_count", 1)))
+        price = per_gpu * int(launch["gpu_count"]) * replicas if per_gpu else None
+        self.stop(ep_id, runpod_key, reason="relaunching with new settings")
+        return self.launch_runpod(runpod_key, model=launch["model"], gpu_type_id=launch["gpu_type_id"],
+                                  gpu_count=int(launch["gpu_count"]), max_model_len=int(launch["max_model_len"]),
+                                  hf_token=hf_token, cloud_type=launch.get("cloud_type", "SECURE"),
+                                  quantization=launch.get("quantization"), price_hr=price,
+                                  volume_gb=int(launch.get("volume_gb", 100)), replicas=replicas,
+                                  idle_stop_min=ep.idle_stop_min, budget=budget, expected=ep.expected or None)
 
     def _stop_pod(self, ep: Endpoint, runpod_key: str) -> None:
         runpod.terminate_pod(runpod_key, ep.pod_id)
