@@ -172,9 +172,9 @@ def test_relaunch_local_keeps_model_and_changes_context(app, monkeypatch, tmp_pa
     launched = []
     real = deploy.EndpointRegistry.launch_local
 
-    def fake_local(self, path, backend, system_kind, port=None, ctx=8192):
+    def fake_local(self, path, backend, system_kind, port=None, ctx=8192, force=False):
         launched.append((path, backend, ctx))
-        monkeypatch.setattr(deploy, "local_command", lambda b, p, port, ctx, name: (["sleep", "30"], f"http://127.0.0.1:{port}/v1", name))
+        monkeypatch.setattr(deploy, "local_command", lambda b, p, port, ctx, name, task="chat": (["sleep", "30"], f"http://127.0.0.1:{port}/v1", name))
         return real(self, path, backend, system_kind, port, ctx)
 
     monkeypatch.setattr(deploy.EndpointRegistry, "launch_local", fake_local)

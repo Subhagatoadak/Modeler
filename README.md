@@ -11,7 +11,7 @@ A desktop studio for open-weight AI models: **download → analyse → plan → 
 | **Code assistant** | Runs **Claude Code**, **OpenAI Codex CLI** or **Gemini CLI** inside the model folder with live output. Gemini CLI uses the Gemini API key from Settings. |
 | **Quantize** | MLX (2-8 bit), GGUF (Q2-Q8 via llama.cpp), bitsandbytes NF4/INT8, GPTQ, AWQ, FP8. Generates an editable script and runs it. GPU-only methods (GPTQ, AWQ, FP8, bitsandbytes) run with one click on a **RunPod NVIDIA GPU**: the result downloads back and the pod terminates itself. A **quality check** compares perplexity against the original model. |
 | **Distill designer** | Drag-and-drop teacher → student pipelines (logit KD, synthetic data, LoRA, eval, export, quantize) compiled to a runnable PyTorch script. Run it on this machine or on a **RunPod GPU** (the trained student downloads back). |
-| **Deploy** | One-click local servers (MLX, llama.cpp, vLLM, Ollama) or vLLM pods on RunPod with a private API key. Add or remove replicas on a running deployment, or let autoscaling follow vLLM's queue. Finds pre-quantized AWQ/GPTQ repos when the plan says INT4. **Speed test** measures real tok/s and time to first token under load. |
+| **Deploy** | One-click local servers (MLX, llama.cpp, vLLM, Ollama, and a **Task server** for non-chat models) or vLLM pods on RunPod with a private API key. Add or remove replicas on a running deployment, or let autoscaling follow vLLM's queue. Finds pre-quantized AWQ/GPTQ repos when the plan says INT4. **Speed test** measures real tok/s and time to first token under load. |
 | **Cost guard** | Live spend for the month, idle auto-stop per deployment (default 30 min), and a monthly budget that blocks launches and, if you choose, terminates every pod when it is used up. |
 | **Playground** | Streaming chat against any endpoint with tokens/sec and time-to-first-token, or **A/B**: the same prompt to two endpoints side by side, with votes. |
 | **Updater** | Checks an updates folder, and optionally a GitHub repo's releases, for a newer `Modeler-x.y.z.dmg` / `.AppImage`; downloads it (resumable) and installs it with one click. |
@@ -20,6 +20,21 @@ A desktop studio for open-weight AI models: **download → analyse → plan → 
 
 - **Ask AI** (bottom-right, or ⌘J): a chat assistant that sees your machine, downloads, deployments and recent jobs, and links you to the right page. It answers with Gemini, or with one of your own running endpoints if you prefer (pick it in the assistant's menu).
 - **Fix with AI**: shown on failed deployments, failed jobs (quantize, distill, RunPod jobs, local servers, quality checks) and failed downloads. It reads the logs and settings and returns the likely cause plus ranked fixes, some with a one-click action: relaunch with a smaller context, a quantized repo, another GPU or backend, retry a download, or open the page to fix a key. Paid relaunches always ask first. API keys and token-like strings are removed before anything is sent.
+
+## Will it work? (any model, not only chat LLMs)
+
+Open a model in Discover, press **Will it work?** on a Library card, or pick it on Deploy. Modeler reads its config and files and shows:
+
+- **What it is**: chat LLM, embedding model, reranker, classifier, T5/BART encoder-decoder, vision-language, speech, diffusion, or a LoRA adapter that needs its base model.
+- **Which engine can run it here**, with a ✔ / ? / ✖ and the reason for each (MLX, llama.cpp, Ollama, vLLM, Task server, RunPod), plus whether it fits in memory.
+- **How to call it** once running, and **AI tips** (Gemini or your own endpoint) on running and using it, from the model card. Tips are saved, so each model is asked about once.
+- A warning when only configs / index files were downloaded and the weights are missing.
+
+Deploy picks the right engine by itself and refuses known-bad pairs (for example an embedding model on MLX, which fails with `Model type bert not supported`), offering the engine that works or **Launch anyway**.
+
+The **Task server** runs non-chat models on this machine behind OpenAI-style routes: `/v1/embeddings` (sentence-transformers), `/v1/rerank`, `/v1/classify`, `/v1/audio/transcriptions` (Whisper; needs ffmpeg), and `/v1/chat/completions` for T5/BART and vision models. Its packages install on first launch. Non-chat endpoints get a **Try** button (similarity matrix, ranking or labels) instead of Chat.
+
+A deployment is only marked ready after a real test request succeeds, so a server that starts but cannot load its model shows as failed, with the reason, instead of as ready.
 
 ## Appearance
 

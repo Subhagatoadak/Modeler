@@ -535,3 +535,25 @@ pre.code { margin: 0; background: var(--console); border: 1px solid var(--border
   .topbar { padding: 12px 22px; } .content { padding: 22px 22px 90px; } .update-banner { margin: 14px 22px 0; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------------------------------------------------------------- model insight (will it work?) */
+.insight { min-width: 0; }
+.ins-box:empty { display: none; }
+.ins-box { padding: 14px; border-radius: 14px; border: 1px solid var(--border); background: var(--grad-soft); }
+.ins-engines { display: grid; gap: 6px; }
+.ins-eng { display: grid; grid-template-columns: 22px 96px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 7px 10px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface-solid); font-size: 13px; }
+.ins-eng .muted { overflow-wrap: anywhere; }
+.ins-eng.no { opacity: .78; }
+.iv { width: 20px; height: 20px; border-radius: 7px; display: inline-grid; place-items: center; font-size: 11px; font-weight: 800; align-self: center; }
+.iv.ok { color: #fff; background: var(--green); }
+.iv.no { color: #fff; background: var(--red); }
+.iv.maybe { color: #fff; background: var(--amber); }
+.ins-tips { margin: 10px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.55; }
+.ins-tips li { margin: 3px 0; }
+.ins-ai { padding: 12px 14px; border-radius: 12px; border: 1px dashed rgba(var(--a1), .35); background: rgba(var(--a1), .04); }
+.ins-ai .md { font-size: 13px; }
+.ins-ai .md h2, .ins-ai .md h3 { font-size: 14px; margin: 12px 0 6px; border: 0; padding: 0; }
+@container content (max-width: 560px) { .ins-eng { grid-template-columns: 22px minmax(0, 1fr); } .ins-eng .muted { grid-column: 2; } }
+.ai-fix .row, .ai-fix .grow { min-width: 0; }
+.ai-fix .row { flex-wrap: wrap; }
