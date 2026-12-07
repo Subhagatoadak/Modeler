@@ -1410,7 +1410,7 @@ async function viewPlayground(root) {
       <div class="chat-log" id="pLog${k}"><div class="empty pEmpty"><div class="big">${icon("sparkles")}</div><h3 style="margin:0;color:var(--text)">Say hello</h3><div class="mt-s">Streaming responses with live speed metrics.</div></div></div></div>`;
   root.innerHTML = `
     <div class="chat">
-      <div class="card col" style="gap:14px;overflow:auto">
+      <div class="card col chat-side">
         <label class="check"><input type="checkbox" id="pAB" ${h.compare ? "checked" : ""}> Compare two endpoints (A/B)</label>
         <label class="field"><span><span class="abOnly">A · </span>Endpoint</span><select id="pEpA">${epOptions(firstA)}</select></label>
         <label class="field abOnly">B · Endpoint<select id="pEpB">${epOptions(firstB)}</select><span class="hint">e.g. the original vs its quantized version</span></label>
@@ -1421,13 +1421,26 @@ async function viewPlayground(root) {
         <div class="abOnly small muted" id="pScore"></div>
         <button class="btn" id="pClear">${icon("trash")} Clear chat</button>
       </div>
-      <div class="col" style="gap:0;min-width:0">
+      <div class="chat-main">
         <div class="ab-panes" id="pPanes">${pane("A")}${pane("B")}</div>
-        <div class="card chat-input ab-input"><textarea id="pIn" rows="1" placeholder="Message…  (Enter to send, Shift+Enter for newline)"></textarea><button class="btn primary lg" id="pSend">${icon("send")}</button></div>
+        <div class="card chat-input ab-input"><textarea id="pIn" rows="1" placeholder="Message…  (Shift+Enter for a new line)"></textarea>
+          <button class="btn ai lg" id="pAdvice" title="Expert advice based on this conversation">${icon("wand")}<span class="hide-narrow">Expert advice</span></button>
+          <button class="btn primary lg" id="pSend" title="Send">${icon("send")}</button></div>
       </div>
     </div>`;
   $("#pT", root).oninput = (e) => ($("#pTv", root).textContent = e.target.value);
-  const hist = { A: [], B: [] }, wins = { A: 0, B: 0 };
+  const fit = () => {
+    const c = $(".chat", root); if (!c) return;
+    const main = c.closest(".main"); const top = c.getBoundingClientRect().top + (main?.scrollTop || 0) - (main?.getBoundingClientRect().top || 0);
+    c.style.height = `${Math.max(420, (main?.clientHeight || innerHeight) - top - 22)}px`;
+    if (main) main.scrollTop = 0;
+  };
+  fit(); requestAnimationFrame(fit);
+  addEventListener("resize", fit);
+  S.cleanups.push(() => removeEventListener("resize", fit));
+  const pIn = $("#pIn", root);
+  pIn.addEventListener("input", () => { pIn.style.height = "auto"; pIn.style.height = `${Math.min(200, pIn.scrollHeight)}px`; });
+  const hist = { A: [], B: [] }, wins = { A: 0, B: 0 }, last = { A: null, B: null };
   let busy = false, ctrls = [];
   const ab = () => $("#pAB", root).checked;
   const epName = (k) => $(`#pEp${k}`, root).selectedOptions[0]?.textContent.trim() || "";
@@ -1447,9 +1460,10 @@ async function viewPlayground(root) {
     if (placeholder) placeholder.outerHTML = "";
     const d = document.createElement("div"); d.className = `msg ${role}`; d.textContent = text; log.appendChild(d); log.scrollTop = log.scrollHeight; return d;
   };
+  const follow = (log) => { if (log.scrollHeight - log.scrollTop - log.clientHeight < 120) log.scrollTop = log.scrollHeight; };
   const clearVotes = () => $$("[data-vote]", root).forEach((x) => (x.parentElement.outerHTML = ""));
   $("#pClear", root).onclick = () => {
-    hist.A = []; hist.B = []; wins.A = wins.B = 0;
+    hist.A = []; hist.B = []; wins.A = wins.B = 0; last.A = last.B = null;
     ["A", "B"].forEach((k) => { $(`#pLog${k}`, root).innerHTML = ""; $(`#pWin${k}`, root).textContent = ""; });
     $("#pScore", root).textContent = "";
   };
@@ -1471,12 +1485,13 @@ async function viewPlayground(root) {
           let j; try { j = JSON.parse(data); } catch { continue; }
           if (j.error) throw new Error(j.error);
           const delta = j.choices?.[0]?.delta?.content ?? j.choices?.[0]?.text ?? "";
-          if (delta) { if (first == null) first = performance.now(); n++; acc += delta; out.textContent = acc; out.parentElement.scrollTop = out.parentElement.scrollHeight; }
+          if (delta) { if (first == null) first = performance.now(); n++; acc += delta; out.textContent = acc; follow(out.parentElement); }
         }
       }
     } catch (e) { if (e.name !== "AbortError") out.innerHTML = `<span style="color:var(--red)">${esc(e.message)}</span>`; }
     const dt = first ? (performance.now() - first) / 1000 : 0;
     const r = { acc, n, tps: dt > 0 ? n / dt : 0, ttft: first ? (first - t0) / 1000 : null };
+    if (acc) last[k] = { tokens_per_sec: +r.tps.toFixed(1), first_token_s: r.ttft != null ? +r.ttft.toFixed(2) : null, chunks: n, total_s: +((performance.now() - t0) / 1000).toFixed(2) };
     if (acc) {
       hist[k].push({ role: "assistant", content: acc });
       const st = document.createElement("span"); st.className = "stats"; st.textContent = `${n} chunks · ${r.tps.toFixed(1)} tok/s · first token ${r.ttft.toFixed(2)}s`; out.appendChild(st);
@@ -1518,7 +1533,80 @@ async function viewPlayground(root) {
     busy = false; $("#pSend", root).innerHTML = icon("send");
   };
   $("#pSend", root).onclick = send;
+  $("#pAdvice", root).onclick = () => {
+    const sides = ab() ? ["A", "B"] : ["A"];
+    if (!sides.some((k) => hist[k].length)) return toast("Chat with the model first - the advice is based on the conversation.");
+    openAdvice({
+      system_prompt: $("#pSys", root).value, temperature: +$("#pT", root).value, max_tokens: +$("#pMax", root).value,
+      votes: ab() ? { ...wins } : null,
+      sides: sides.map((k) => ({ label: k, endpoint_id: $(`#pEp${k}`, root).value, messages: hist[k], metrics: last[k] })),
+    }, {
+      system: (text) => { $("#pSys", root).value = text; toast("System prompt updated", "ok"); },
+      settings: (o) => {
+        if (o.temperature != null) { $("#pT", root).value = o.temperature; $("#pTv", root).textContent = o.temperature; }
+        if (o.max_tokens != null) $("#pMax", root).value = o.max_tokens;
+        toast("Settings applied", "ok");
+      },
+    });
+  };
   $("#pIn", root).onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } };
+}
+
+/** Stream expert advice about a Playground session into a modal; offer to apply a suggested system prompt / settings. */
+function openAdvice(body, apply) {
+  const { el, close } = openModal(`<div class="row between"><h2>${icon("wand")} Expert advice</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+    <div class="muted small">Based on this conversation, your settings, the speed and the model.</div>
+    <div class="adv-out md mt" id="advOut"><div class="row small muted"><span class="spinner"></span> Reading the conversation…</div></div>
+    <div class="row wrap mt-s" id="advApply"></div>
+    <div class="input-group mt"><input id="advQ" placeholder="Ask something specific (e.g. how do I make answers shorter?)"><button class="btn ai" id="advAsk">${icon("send")} Ask</button></div>
+    <div class="dim small mt-s" id="advProv"></div>`);
+  let ctrl = null;
+  const run = async (question = "") => {
+    ctrl?.abort(); ctrl = new AbortController();
+    const out = $("#advOut", el), applyBox = $("#advApply", el);
+    applyBox.innerHTML = "";
+    out.innerHTML = `<div class="row small muted"><span class="spinner"></span> Reading the conversation…</div>`;
+    let acc = "", raf = 0;
+    const paint = () => { raf = 0; out.innerHTML = md(acc); wireMarkdown(out); };
+    try {
+      const res = await fetch("/api/helper/advice", { method: "POST", signal: ctrl.signal,
+        headers: { "content-type": "application/json", "x-modeler-token": TOKEN }, body: JSON.stringify({ ...body, question }) });
+      if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.detail || `HTTP ${res.status}`); }
+      const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+      while (true) {
+        const { value, done } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split("\n\n"); buf = parts.pop();
+        for (const p of parts) {
+          const data = p.replace(/^data:\s?/, "").trim();
+          if (!data || data === "[DONE]") continue;
+          let j; try { j = JSON.parse(data); } catch { continue; }
+          if (j.error) throw new Error(j.error);
+          if (j.provider) $("#advProv", el).textContent = `Answered by ${String(j.provider).startsWith("endpoint:") ? "your endpoint" : j.provider}`;
+          if (j.t) { acc += j.t; if (!raf) raf = requestAnimationFrame(paint); }
+        }
+      }
+      cancelAnimationFrame(raf); paint();
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      out.innerHTML = /Gemini API key|provider/i.test(e.message)
+        ? `<div class="small muted">Add a Gemini API key in <a href="#/settings">Settings</a>, or pick one of your endpoints in the Ask AI menu, to get advice.</div>`
+        : `<div class="small" style="color:var(--red)">${esc(e.message)}</div>`;
+      return;
+    }
+    const sys = acc.match(/```system[ \t]*\n([\s\S]*?)```/);
+    const set = acc.match(/```settings[ \t]*\n([\s\S]*?)```/);
+    let settings = null; try { settings = set ? JSON.parse(set[1]) : null; } catch { /* ignore */ }
+    if (sys) applyBox.insertAdjacentHTML("beforeend", `<button class="btn sm primary" id="advSys">${icon("check")} Use the suggested system prompt</button>`);
+    if (settings) applyBox.insertAdjacentHTML("beforeend", `<button class="btn sm" id="advSet">${icon("check")} Apply ${esc(Object.entries(settings).map(([k, v]) => `${k.replace("_", " ")} ${v}`).join(", "))}</button>`);
+    $("#advSys", el)?.addEventListener("click", (ev) => { apply.system(sys[1].trim()); ev.currentTarget.disabled = true; });
+    $("#advSet", el)?.addEventListener("click", (ev) => { apply.settings(settings); ev.currentTarget.disabled = true; });
+  };
+  $("#advAsk", el).onclick = () => run($("#advQ", el).value.trim());
+  $("#advQ", el).onkeydown = (e) => { if (e.key === "Enter") run($("#advQ", el).value.trim()); };
+  $$("[data-close]", el).forEach((b) => b.addEventListener("click", () => ctrl?.abort()));
+  run();
+  return close;
 }
 
 // ======================================================================= SETTINGS

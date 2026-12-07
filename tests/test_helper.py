@@ -186,3 +186,34 @@ def test_relaunch_local_keeps_model_and_changes_context(app, monkeypatch, tmp_pa
     assert launched[-1] == (str(model), "llamacpp", 4096)
     for e in list(st.endpoints.endpoints):
         st.endpoints.stop(e)
+
+
+def test_playground_advice_streams_with_conversation_context(app, monkeypatch):
+    a, c = app
+    st = a.state.modeler
+    st.settings.update({"gemini_api_key": "k"})
+    ep = st.endpoints.add_custom("qwen-7b", "http://127.0.0.1:9/v1", "qwen", "")
+    seen = []
+
+    def fake_stream(key, messages, model, system, **kw):
+        seen.append((system, messages))
+        yield "### Verdict\n⚠️ Answers are cut off.\n"
+        yield "```settings\n{\"max_tokens\": 2048}\n```"
+
+    monkeypatch.setattr(gemini, "stream_chat", fake_stream)
+    body = {"system_prompt": "You are terse.", "temperature": 1.4, "max_tokens": 64,
+            "sides": [{"label": "A", "endpoint_id": ep.id, "metrics": {"tokens_per_sec": 31.5},
+                       "messages": [{"role": "user", "content": "Explain KV cache"},
+                                    {"role": "assistant", "content": "The KV cache stores keys and"}]}],
+            "question": "why does it stop mid-sentence?"}
+    events = sse(c.post("/api/helper/advice", json=body).text)
+    assert events[0] == {"provider": "gemini"}
+    assert "".join(e.get("t", "") for e in events).startswith("### Verdict")
+    system, msgs = seen[0]
+    sent = msgs[0]["content"]
+    assert "senior LLM engineer" in system and "`settings`" in system
+    assert "Explain KV cache" in sent and '"max_tokens": 64' in sent and "qwen-7b" in sent and "31.5" in sent
+    assert "why does it stop mid-sentence?" in sent
+    # nothing to review yet → a clear 400
+    r = c.post("/api/helper/advice", json={"sides": [{"label": "A", "endpoint_id": ep.id, "messages": []}]})
+    assert r.status_code == 400 and "Chat with a model first" in r.json()["detail"]

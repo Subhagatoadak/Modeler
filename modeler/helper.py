@@ -81,6 +81,34 @@ Write code ONLY in fenced blocks that start and end on their own lines.
 {guide}
 """
 
+ADVICE_SYSTEM = """\
+You are a senior LLM engineer reviewing a user's Playground session in Modeler (a desktop app that serves models
+locally or on RunPod). You get the conversation(s), the sampling settings, live speed numbers, the endpoint and model
+facts and the machine. Give expert, specific advice based on what actually happened in THIS conversation - quote
+short bits of it when useful. Markdown, these sections:
+### Verdict
+One or two lines: how well the model is doing for what the user is trying to do (start with ✅, ⚠️ or ❌).
+### What the answers show
+2-4 bullets: correctness, hallucinations, instruction following, format, verbosity, repetition, refusals, truncation
+(answer cut at max tokens), signs of a wrong chat template (echoing role tags, rambling, never stopping) or of a
+base (non-instruct) model. In A/B mode compare A and B directly and say which is better and why.
+### Do this next
+Numbered, concrete changes: prompt wording, system prompt, temperature / max tokens values, context length, a
+different model size or quantization, an instruct variant, or an engine change - using Modeler's pages as links like
+[Deploy](#/deploy), [Quantize](#/quantize), [Analyze & Plan](#/analyze). Mention speed only if it matters
+(compare tok/s with what this machine/GPU should give).
+### Better system prompt
+Only if it would help: a ready-to-use system prompt for what the user is doing, in a fenced block with the language
+tag `system` (```system on its own line).
+### Suggested settings
+Only if a change would help: one fenced block with the language tag `settings` holding JSON like
+{{"temperature": 0.3, "max_tokens": 1024}}.
+Under 350 words outside the code blocks. Never invent benchmark numbers. Code ONLY in fenced blocks that start and end
+on their own lines.
+
+{guide}
+"""
+
 CHAT_SYSTEM = """\
 You are the built-in assistant of Modeler. Help the user use the app and fix problems with downloading, planning,
 quantizing, distilling and deploying models. Be concrete and brief: short paragraphs or bullet lists, exact settings,
@@ -436,3 +464,36 @@ def chat_system(state, page: str = "", focus: dict | None = None) -> str:
         except HelperError:
             pass
     return system
+
+
+def advice_context(state, body: dict) -> list[dict]:
+    """The user turn for ADVICE_SYSTEM: what happened in the Playground plus endpoint/model/machine facts."""
+    from . import modelinfo
+    sides = []
+    for side in body.get("sides") or []:
+        ep = state.endpoints.endpoints.get(str(side.get("endpoint_id") or ""))
+        info = {}
+        if ep is not None:
+            info = {k: v for k, v in _ep_dict(ep, time.time()).items()
+                    if k in ("name", "kind", "backend", "model", "task", "launch", "price_hr", "status", "source_path")}
+            if ep.source_path:
+                try:
+                    mi = modelinfo.inspect_local(ep.source_path, state.system().get("kind", "cpu"))
+                    info["model_facts"] = {k: mi.get(k) for k in ("task_label", "model_type", "architectures", "formats")}
+                except (ValueError, OSError):
+                    pass
+        convo = [{"role": m.get("role"), "content": str(m.get("content", ""))[:4000]}
+                 for m in (side.get("messages") or [])[-24:] if m.get("role") in ("user", "assistant")]
+        sides.append({"label": side.get("label", "A"), "endpoint": info, "metrics": side.get("metrics") or {},
+                      "conversation": convo})
+    if not any(s["conversation"] for s in sides):
+        raise HelperError("Chat with a model first - the advice is based on the conversation.")
+    facts = {"mode": "A/B comparison" if len(sides) > 1 else "single model",
+             "settings": {k: body.get(k) for k in ("system_prompt", "temperature", "max_tokens")},
+             "votes": body.get("votes"), "sides": sides, "machine": state.system_summary()}
+    text = redact(json.dumps(facts, indent=1, default=str))
+    if len(text) > 60_000:  # keep the newest turns
+        text = text[:20_000] + "\n…\n" + text[-40_000:]
+    note = str(body.get("question") or "").strip()[:1000]
+    return [{"role": "user", "content": "Review this Playground session:\n```json\n" + text + "\n```"
+             + (f"\n\nThe user asks: {note}" if note else "")}]
