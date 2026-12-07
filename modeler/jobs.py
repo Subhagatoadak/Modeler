@@ -33,6 +33,7 @@ class Job:
     base: int = 0  # index of lines[0] in the full log
     proc: subprocess.Popen | None = None
     cancelled: bool = False
+    on_cancel: Callable[["Job"], None] | None = None  # remote jobs (no local process)
 
     def summary(self) -> dict:
         return {
@@ -126,8 +127,26 @@ class JobRunner:
             nxt = job.base + len(job.lines)
         return {"lines": lines, "next": nxt, "status": job.status, "returncode": job.returncode, "truncated": since < job.base}
 
+    def start_remote(self, kind: str, title: str, meta: dict | None = None,
+                     on_cancel: Callable[[Job], None] | None = None) -> Job:
+        """A job driven by someone else (e.g. a RunPod pod): log lines and the final status are pushed in."""
+        job = Job(id=uuid.uuid4().hex[:10], kind=kind, title=title, cmd=[], cwd=None, meta=meta or {}, on_cancel=on_cancel)
+        with self._lock:
+            self.jobs[job.id] = job
+        return job
+
+    def finish(self, job: Job, status: str, returncode: int | None = None) -> None:
+        if job.status != "running":
+            return
+        job.status, job.returncode, job.ended = status, returncode, time.time()
+        self.log(job, f"── finished: {status} in {job.ended - job.started:.0f}s")
+
     def cancel(self, job_id: str) -> None:
         job = self.get(job_id)
+        if job.proc is None and job.on_cancel and job.status == "running":
+            job.cancelled = True
+            threading.Thread(target=job.on_cancel, args=(job,), daemon=True).start()
+            return
         if job.proc and job.proc.poll() is None:
             job.cancelled = True
             try:

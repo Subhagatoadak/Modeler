@@ -36,7 +36,8 @@ def build_info() -> dict:
 
 
 def default_update_dir() -> str:
-    return build_info().get("update_dir") or str(Path(__file__).resolve().parent.parent / "dist")
+    # ~/Modeler-updates: macOS privacy protection does not cover it (unlike ~/Documents, ~/Desktop, ~/Downloads)
+    return build_info().get("update_dir") or str(Path.home() / "Modeler-updates")
 
 
 def platform_ext() -> str:
@@ -64,7 +65,15 @@ def check(update_dir: str | None, ext: str | None = None, current: str = __versi
     ext = (ext or platform_ext()).lower()
     arch = os.uname().machine
     best = None
-    for f in folder.iterdir():
+    try:
+        entries = list(folder.iterdir())
+    except PermissionError:
+        result["error"] = ("macOS blocked access to this folder (Documents, Desktop and Downloads need permission in "
+                           "System Settings → Privacy & Security → Files and Folders). Use a folder outside them, "
+                           "e.g. ~/Modeler-updates")
+        result["blocked"] = True
+        return result
+    for f in entries:
         m = NAME_RE.match(f.name)
         if not m or m.group(2).lower() != ext or not f.is_file():
             continue
@@ -128,3 +137,58 @@ chmod +x {q(str(target))}
         subprocess.Popen(["/bin/bash", "-c", script], stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
                          start_new_session=True)
     return {"ok": True, "target": str(target), "restart": True}
+
+
+# ---------------------------------------------------------------------------- GitHub releases
+GITHUB_API = os.environ.get("MODELER_GITHUB_API", "https://api.github.com")
+
+
+def pick_asset(assets: list[dict], ext: str | None = None, arch: str | None = None) -> dict | None:
+    """The release asset for this platform: Modeler-<v>-<arch>.dmg on macOS, .AppImage on Linux."""
+    ext = (ext or platform_ext()).lower()
+    arch = arch or os.uname().machine
+    aliases = {"arm64": {"arm64", "aarch64"}, "aarch64": {"arm64", "aarch64"}, "x86_64": {"x86_64", "amd64", "x64"}}
+    mine = aliases.get(arch, {arch})
+    other = set().union(*aliases.values()) - mine
+    best = None
+    for a in assets:
+        m = NAME_RE.match(a.get("name", ""))
+        if not m or m.group(2).lower() != ext:
+            continue
+        low = a["name"].lower()
+        if any(o in low for o in other) and not any(x in low for x in mine):
+            continue  # built for another CPU
+        score = 1 if any(x in low for x in mine) else 0
+        if best is None or score > best[0]:
+            best = (score, a)
+    return best[1] if best else None
+
+
+def check_github(repo: str, current: str = __version__, ext: str | None = None, arch: str | None = None,
+                 timeout: float = 15) -> dict:
+    """Latest GitHub release of `repo` ("owner/name") with an asset for this platform."""
+    import httpx
+
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo or ""):
+        return {"error": "set the GitHub repository as owner/name"}
+    try:
+        r = httpx.get(f"{GITHUB_API}/repos/{repo}/releases/latest", timeout=timeout,
+                      headers={"Accept": "application/vnd.github+json", "User-Agent": "Modeler-updater"})
+    except httpx.HTTPError as exc:
+        return {"error": f"GitHub unreachable: {exc}"}
+    if r.status_code == 404:
+        return {"error": f"no published release in {repo} (or the repository is private)"}
+    if r.status_code != 200:
+        return {"error": f"GitHub API error {r.status_code}"}
+    rel = r.json()
+    asset = pick_asset(rel.get("assets") or [], ext, arch)
+    version = ".".join(map(str, parse_version(rel.get("tag_name") or "")))
+    out = {"repo": repo, "latest": version, "tag": rel.get("tag_name"), "notes": (rel.get("body") or "")[:4000],
+           "html_url": rel.get("html_url"), "available": False}
+    if not asset:
+        out["error"] = f"release {rel.get('tag_name')} has no {(ext or platform_ext())} for this computer"
+        return out
+    v = parse_version(NAME_RE.match(asset["name"]).group(1))
+    out.update(file_name=asset["name"], url=asset["browser_download_url"], size=asset.get("size"),
+               latest=".".join(map(str, v)), available=v > parse_version(current))
+    return out

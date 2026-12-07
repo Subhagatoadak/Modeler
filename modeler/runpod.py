@@ -35,6 +35,23 @@ def gpu_prices(api_key: str) -> list[dict]:
     return data.get("data", {}).get("gpuTypes", [])
 
 
+def create_pod(api_key: str, *, name: str, image: str, gpu_type_id: str, gpu_count: int = 1, env: dict | None = None,
+               entrypoint: list[str] | None = None, start_cmd: list[str] | None = None, cloud_type: str = "SECURE",
+               volume_gb: int = 100, container_disk_gb: int = 40, ports: list[str] | None = None) -> dict:
+    """Create a GPU pod (RunPod REST v1). Returns the pod object (with "id")."""
+    body = {
+        "name": name, "imageName": image, "gpuTypeIds": [gpu_type_id], "gpuCount": gpu_count, "cloudType": cloud_type,
+        "containerDiskInGb": container_disk_gb, "volumeInGb": volume_gb, "volumeMountPath": "/workspace",
+        "ports": ports or ["8000/http"], "env": env or {},
+    }
+    if entrypoint is not None:
+        body["dockerEntrypoint"] = entrypoint
+    if start_cmd is not None:
+        body["dockerStartCmd"] = start_cmd
+    r = httpx.post(f"{REST}/pods", json=body, headers=_headers(api_key), timeout=60)
+    return _check(r)
+
+
 def create_vllm_pod(
     api_key: str,
     *,
@@ -63,21 +80,8 @@ def create_vllm_pod(
     env = {"HF_HOME": "/workspace/hf"}
     if hf_token:
         env["HF_TOKEN"] = hf_token
-    body = {
-        "name": name,
-        "imageName": image,
-        "gpuTypeIds": [gpu_type_id],
-        "gpuCount": gpu_count,
-        "cloudType": cloud_type,
-        "containerDiskInGb": container_disk_gb,
-        "volumeInGb": volume_gb,
-        "volumeMountPath": "/workspace",
-        "ports": ["8000/http"],
-        "env": env,
-        "dockerStartCmd": args,
-    }
-    r = httpx.post(f"{REST}/pods", json=body, headers=_headers(api_key), timeout=60)
-    return _check(r)
+    return create_pod(api_key, name=name, image=image, gpu_type_id=gpu_type_id, gpu_count=gpu_count, env=env,
+                      start_cmd=args, cloud_type=cloud_type, volume_gb=volume_gb, container_disk_gb=container_disk_gb)
 
 
 def list_pods(api_key: str) -> list[dict]:
@@ -90,3 +94,7 @@ def terminate_pod(api_key: str, pod_id: str) -> None:
 
 def proxy_url(pod_id: str, port: int = 8000) -> str:
     return f"https://{pod_id}-{port}.proxy.runpod.net/v1"
+
+
+def proxy_root(pod_id: str, port: int = 8000) -> str:
+    return os.environ.get("RUNPOD_PROXY_TEMPLATE", "https://{pod}-{port}.proxy.runpod.net").format(pod=pod_id, port=port)

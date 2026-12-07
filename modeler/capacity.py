@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -98,11 +99,18 @@ def save_price_overrides(rows: list[dict]) -> int:
 
 def lookup_gpu(name: str) -> GPU | None:
     n = name.lower().replace("nvidia", "").replace("geforce", "").strip()
+
+    def has(hay: str, needle: str) -> bool:  # whole-token match, so "a40" never matches "a4000"
+        return bool(needle) and re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", hay) is not None
+
+    for g in DEFAULT_GPUS:  # exact name or RunPod id wins outright
+        if n in (g.name.lower(), g.id.lower().replace("nvidia", "").replace("geforce", "").strip()):
+            return g
     best = None
     for g in DEFAULT_GPUS:
         key = g.name.lower()
         gid = g.id.lower().replace("nvidia", "").replace("geforce", "").strip()
-        if key in n or n in key or n == gid or gid in n:
+        if has(n, key) or has(key, n) or has(n, gid):
             if best is None or len(g.name) > len(best.name):
                 best = g
     return best
@@ -417,12 +425,13 @@ def _decode_perf(spec: ModelSpec, usage: UsageProfile, precision: str, bandwidth
     return {"per_user_tps": aggregate / users, "aggregate_tps": aggregate, "ttft_s": ttft}
 
 
-def _gpu_option(spec: ModelSpec, usage: UsageProfile, gpu: GPU, n: int, precision: str) -> dict | None:
+def _gpu_option(spec: ModelSpec, usage: UsageProfile, gpu: GPU, n: int, precision: str, cal: float = 1.0) -> dict | None:
     price = gpu.community_price_hr if usage.cloud == "community" and gpu.community_price_hr else gpu.price_hr
     usable = n * (gpu.vram_gb * 0.92 - 1.0)
-    eff = 1.0 if n == 1 else 0.85 ** math.log2(n)
+    eff = (1.0 if n == 1 else 0.85 ** math.log2(n)) * cal  # cal: measured/predicted speed from load tests
     bw, tf = gpu.bandwidth_gbs * n * eff, gpu.tflops * n * eff
-    base = {"gpu": gpu.name, "gpu_id": gpu.id, "count": n, "vram_gb": gpu.vram_gb * n, "precision": precision}
+    base = {"gpu": gpu.name, "gpu_id": gpu.id, "count": n, "vram_gb": gpu.vram_gb * n, "precision": precision,
+            "calibrated": cal != 1.0}
 
     if usage.workload != "inference":
         mem = training_memory(spec, usage)
@@ -440,24 +449,78 @@ def _gpu_option(spec: ModelSpec, usage: UsageProfile, gpu: GPU, n: int, precisio
             "headroom_pct": 100 * (1 - mem["total_gb"] / usable),
         }
 
-    mem = inference_memory(spec, usage, precision)
-    if mem["total_gb"] > usable:
+    if inference_memory(spec, usage, precision, users=1)["total_gb"] > usable:
         return None
-    perf = _decode_perf(spec, usage, precision, bw, tf, usage.concurrent_users)
+    # Horizontal scaling: how many concurrent users can ONE replica (pod) serve at the target speed?
+    cap = replica_capacity(spec, usage, precision, usable, bw, tf)
+    users = usage.concurrent_users
+    meets = cap > 0
+    replicas = math.ceil(users / cap) if meets else 1
+    per_replica = math.ceil(users / replicas)
+    if not meets:  # even one user is too slow here: report the single-replica numbers
+        per_replica = min(users, max(1, _max_users_in_memory(spec, usage, precision, usable)))
+    perf = _decode_perf(spec, usage, precision, bw, tf, per_replica)
+    # request volume can also force extra replicas (throughput over the day)
     daily_capacity = perf["aggregate_tps"] * 86400 * 0.5
     needed = usage.requests_per_day * usage.output_tokens
-    replicas = max(1, math.ceil(needed / daily_capacity)) if daily_capacity else 1
+    volume_replicas = max(1, math.ceil(needed / daily_capacity)) if daily_capacity else 1
+    replicas = max(replicas, volume_replicas)
+    mem = inference_memory(spec, usage, precision, users=per_replica)
     cost_hr = price * n * replicas
     return {
         **base, "need_gb": mem["total_gb"], "fits": True,
-        "per_user_tps": perf["per_user_tps"], "aggregate_tps": perf["aggregate_tps"], "ttft_s": perf["ttft_s"],
-        "meets_target": perf["per_user_tps"] >= usage.target_tokens_per_sec,
-        "replicas": replicas, "price_hr": cost_hr, "monthly_cost": cost_hr * usage.hours_per_day * 30,
+        "per_user_tps": perf["per_user_tps"], "aggregate_tps": perf["aggregate_tps"] * replicas, "ttft_s": perf["ttft_s"],
+        "meets_target": meets, "replicas": replicas, "users_per_replica": per_replica,
+        "max_users_per_replica": cap, "gpus_per_replica": n, "total_gpus": n * replicas,
+        "price_hr": cost_hr, "replica_price_hr": price * n, "monthly_cost": cost_hr * usage.hours_per_day * 30,
         "headroom_pct": 100 * (1 - mem["total_gb"] / usable), "quality": QUALITY.get(precision, 100),
+        "strategy": ("scale out" if replicas > 1 else "single pod") + (f" · {n}-GPU tensor parallel" if n > 1 else ""),
     }
 
 
-def local_fit(spec: ModelSpec, usage: UsageProfile, system: dict) -> dict:
+def _max_users_in_memory(spec: ModelSpec, usage: UsageProfile, precision: str, usable_gb: float, limit: int = 4096) -> int:
+    lo, hi = 0, limit
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if inference_memory(spec, usage, precision, users=mid)["total_gb"] <= usable_gb:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def replica_capacity(spec: ModelSpec, usage: UsageProfile, precision: str, usable_gb: float, bw: float, tf: float) -> int:
+    """Largest number of concurrent users one replica holds in memory while keeping the per-user speed target."""
+    hi = _max_users_in_memory(spec, usage, precision, usable_gb)
+    lo = 0
+    while lo < hi:  # per-user speed only falls as users grow -> binary search
+        mid = (lo + hi + 1) // 2
+        if _decode_perf(spec, usage, precision, bw, tf, mid)["per_user_tps"] >= usage.target_tokens_per_sec:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+SCALE_LEVELS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500]
+
+
+def scaling_curve(option: dict, usage: UsageProfile, levels: list[int] | None = None) -> list[dict]:
+    """Replicas and cost needed for growing user counts with the chosen pod shape."""
+    cap = option.get("max_users_per_replica") or 0
+    if cap <= 0:
+        return []
+    levels = sorted(set((levels or SCALE_LEVELS) + [usage.concurrent_users]))
+    rows = []
+    for users in levels:
+        r = math.ceil(users / cap)
+        hr = r * option["replica_price_hr"]
+        rows.append({"users": users, "replicas": r, "gpus": r * option["gpus_per_replica"], "price_hr": hr,
+                     "monthly_cost": hr * usage.hours_per_day * 30, "current": users == usage.concurrent_users})
+    return rows
+
+
+def local_fit(spec: ModelSpec, usage: UsageProfile, system: dict, cal: float = 1.0) -> dict:
     acc = system.get("accelerator") or {}
     usable = acc.get("usable_gb", 0)
     kind = system.get("kind", "cpu")
@@ -468,7 +531,7 @@ def local_fit(spec: ModelSpec, usage: UsageProfile, system: dict) -> dict:
         if usage.workload != "inference":
             break
         mem = inference_memory(spec, local_usage, p, users=1)
-        perf = _decode_perf(spec, local_usage, p, acc.get("bandwidth_gbs", 50), acc.get("tflops", 1), 1)
+        perf = _decode_perf(spec, local_usage, p, acc.get("bandwidth_gbs", 50) * cal, acc.get("tflops", 1) * cal, 1)
         rows.append({
             "precision": p, "label": PRECISION_LABEL.get(p, p), "need_gb": mem["total_gb"],
             "fits": mem["total_gb"] <= usable, "tps": perf["per_user_tps"], "ttft_s": perf["ttft_s"],
@@ -484,7 +547,7 @@ def local_fit(spec: ModelSpec, usage: UsageProfile, system: dict) -> dict:
         training_ok = {"need_gb": need, "fits": need <= usable}
     return {
         "usable_gb": usable, "machine": acc.get("name"), "rows": rows, "recommended": best,
-        "runtime": runtime, "training": training_ok,
+        "runtime": runtime, "training": training_ok, "calibrated": cal != 1.0,
         "verdict": (
             f"Runs locally at {best['label']} (~{best['tps']:.0f} tok/s)" if best
             else "Too large for this machine - use a smaller model, a heavier quant, or a cloud GPU"
@@ -492,8 +555,11 @@ def local_fit(spec: ModelSpec, usage: UsageProfile, system: dict) -> dict:
     }
 
 
-def plan(spec: ModelSpec, usage: UsageProfile, system: dict | None = None, gpus: list[GPU] | None = None) -> dict:
+def plan(spec: ModelSpec, usage: UsageProfile, system: dict | None = None, gpus: list[GPU] | None = None,
+         calibration: dict[str, float] | None = None) -> dict:
+    """`calibration` maps a GPU id (or "local") to measured/predicted speed from load tests."""
     gpus = gpus or load_gpus()
+    calibration = calibration or {}
     if usage.workload != "inference":
         precisions = [usage.workload]
     elif usage.precision in ("auto", ""):
@@ -502,22 +568,22 @@ def plan(spec: ModelSpec, usage: UsageProfile, system: dict | None = None, gpus:
         precisions = [usage.precision]
 
     options = []
+    shapes: dict[tuple[str, str], list[dict]] = {}
     for gpu in gpus:
         for p in precisions:
             if p == "fp8" and not gpu.fp8:
                 continue
-            chosen = None
-            for n in (1, 2, 4, 8):
-                opt = _gpu_option(spec, usage, gpu, n, p)
-                if opt is None:
-                    continue
-                if chosen is None:
-                    chosen = opt
-                if opt["meets_target"]:
-                    chosen = opt
-                    break
-            if chosen:
-                options.append(chosen)
+            cal = calibration.get(gpu.id, 1.0)
+            candidates = [o for n in (1, 2, 4, 8) if (o := _gpu_option(spec, usage, gpu, n, p, cal))]
+            if not candidates:
+                continue
+            shapes[(gpu.id, p)] = candidates
+            meeting = [o for o in candidates if o["meets_target"]]
+            if meeting:
+                # cheapest way to serve everyone: bigger pods (scale up) vs more pods (scale out)
+                options.append(min(meeting, key=lambda o: (o.get("job_cost") or o["price_hr"], o["replicas"], o["count"])))
+            else:
+                options.append(candidates[0])
 
     cost_key = (lambda o: o["job_cost"]) if usage.workload != "inference" else (lambda o: o["price_hr"])
     options.sort(key=lambda o: (not o["meets_target"], cost_key(o)))
@@ -557,6 +623,20 @@ def plan(spec: ModelSpec, usage: UsageProfile, system: dict | None = None, gpus:
             "Prices are approximate RunPod on-demand rates - refresh them with your RunPod API key.",
         ],
     }
+    if usage.workload == "inference" and (best := picks.get("best_value")):
+        result["scaling"] = {
+            "option": best,
+            "curve": scaling_curve(best, usage),
+            # same GPU type and precision, every pod shape: lets the UI contrast scale-up with scale-out
+            "shapes": [o for o in shapes.get((best["gpu_id"], best["precision"]), []) if o["meets_target"]],
+        }
+        result["assumptions"].append(
+            "Scale-out: identical replicas behind a load balancer; each replica holds as many users as its memory and "
+            "the per-user speed target allow."
+        )
+    if calibration:
+        result["assumptions"].append(
+            "Calibrated with your load tests: " + ", ".join(f"{k} ×{v:.2f}" for k, v in sorted(calibration.items())) + ".")
     if system:
-        result["local"] = local_fit(spec, usage, system)
+        result["local"] = local_fit(spec, usage, system, calibration.get("local", 1.0))
     return result

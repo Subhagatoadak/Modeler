@@ -33,7 +33,7 @@ jobs:
             libxcb-keysyms1 libxcb-shape0 libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libasound2
       - name: Build AppImage
         env:
-          MODELER_UPDATE_DIR: "~/Downloads"
+          MODELER_UPDATE_DIR: "~/Modeler-updates"
         run: bash scripts/build_linux.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -43,12 +43,32 @@ jobs:
   macos:
     needs: test
     runs-on: macos-14
+    env:
+      # Optional repository secrets. Without them the DMG is ad-hoc signed (fine for your own Macs).
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}            # base64 of a "Developer ID Application" .p12
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MODELER_SIGN_IDENTITY: ${{ secrets.MODELER_SIGN_IDENTITY }}  # "Developer ID Application: Name (TEAMID)"
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - name: Import signing certificate
+        if: env.MACOS_CERT_P12 != ''
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"; KC_PW="$(openssl rand -hex 16)"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
       - name: Build DMG
         env:
-          MODELER_UPDATE_DIR: "~/Downloads"
+          MODELER_UPDATE_DIR: "~/Modeler-updates"
         run: bash scripts/build_macos.sh
       - uses: actions/upload-artifact@v4
         with:

@@ -61,7 +61,7 @@ function template(kind) {
   return { nodes: Object.values(n), edges };
 }
 
-export async function renderDesigner(root, ctx, { api, take }) {
+export async function renderDesigner(root, ctx, { api, take, openCloudRun }) {
   const saved = JSON.parse(localStorage.getItem("modeler-pipeline") || "null");
   let P = saved?.nodes?.length ? saved : template("logit");
   uid = Math.max(uid, ...P.nodes.map((n) => +String(n.id).slice(1) + 1));
@@ -71,6 +71,7 @@ export async function renderDesigner(root, ctx, { api, take }) {
   ctx.actions(`
     <select id="tpl" style="width:auto"><option value="">Templates…</option><option value="logit">Logit KD + LoRA</option><option value="synthetic">Synthetic data (sequence KD)</option><option value="sft">Plain LoRA fine-tune</option></select>
     <button class="btn" id="pvCode">${icon("code")} View code</button>
+    <button class="btn" id="pvCloud">${icon("cloud")} Run on RunPod</button>
     <button class="btn primary" id="pvRun">${icon("play")} Save & run</button>`);
 
   root.innerHTML = `
@@ -82,7 +83,7 @@ export async function renderDesigner(root, ctx, { api, take }) {
       <div class="canvas-wrap" id="cw">
         <div class="canvas" id="cv"><svg class="edges" id="edges"></svg></div>
         <div class="canvas-tools"><button class="btn icon sm" id="zIn">${icon("zoomin")}</button><button class="btn icon sm" id="zOut">${icon("zoomout")}</button><button class="btn icon sm" id="zFit">${icon("fit")}</button></div>
-        <div class="canvas-hint"><span class="kbd">drag</span> pan · <span class="kbd">scroll</span> zoom · <span class="kbd">⌫</span> delete node</div>
+        <div class="canvas-hint"><span class="kbd">drag</span>/<span class="kbd">scroll</span> pan · <span class="kbd">pinch</span>/<span class="kbd">⌘ scroll</span> zoom · <span class="kbd">⌫</span> delete node</div>
       </div>
       <div class="card inspector" id="insp"></div>
     </div>`;
@@ -218,8 +219,17 @@ export async function renderDesigner(root, ctx, { api, take }) {
   });
   cw.addEventListener("wheel", (e) => {
     e.preventDefault();
+    // Two-finger trackpad swipes and plain wheel scroll pan in both directions (shift+wheel scrolls sideways);
+    // pinch (reported as ctrl+wheel) or ⌘/ctrl+wheel zooms around the pointer.
+    if (!(e.ctrlKey || e.metaKey)) {
+      const k = e.deltaMode === 1 ? 16 : 1;
+      let dx = e.deltaX * k, dy = e.deltaY * k;
+      if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+      view.x -= dx; view.y -= dy; applyView(); clearTimeout(cw._saveT); cw._saveT = setTimeout(save, 250);
+      return;
+    }
     const r = cw.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
-    const z = Math.min(2, Math.max(0.3, view.z * (e.deltaY < 0 ? 1.1 : 0.9)));
+    const z = Math.min(2, Math.max(0.3, view.z * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.01))));
     view.x = mx - ((mx - view.x) * z) / view.z; view.y = my - ((my - view.y) * z) / view.z; view.z = z;
     applyView(); save();
   }, { passive: false });
@@ -285,6 +295,13 @@ export async function renderDesigner(root, ctx, { api, take }) {
       attachConsole($(".console", el), r.job.id, { title: r.job.title, onDone: (s) => toast(`Distillation ${s}`, s === "succeeded" ? "ok" : "err") });
     } catch (e) { toastErr(e); }
   };
+
+  $("#pvCloud").onclick = () => openCloudRun({ kind: "distill", pipeline: P, title: "Distill on a RunPod GPU", onJob: (job) => {
+    const { el } = openDrawer(`<div class="row between"><h2>Distillation on RunPod</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+      <div class="muted small mono mb">result → ${esc(job.meta.output)}</div>${consoleHTML("RunPod pod")}`);
+    $(".console-body", el).style.height = "calc(100vh - 170px)";
+    attachConsole($(".console", el), job.id, { title: job.title, onDone: (s) => toast(`RunPod distillation ${s}`, s === "succeeded" ? "ok" : "err") });
+  } });
 
   applyView(); drawNodes(); inspector();
   if (!saved) setTimeout(() => $("#zFit", root)?.click(), 50);

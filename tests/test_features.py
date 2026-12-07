@@ -168,3 +168,49 @@ def test_updater_finds_newest_build(tmp_path):
     assert not updater.check(str(tmp_path), ext="dmg", current="0.3.0")["available"]
     assert updater.check(str(tmp_path / "nope"))["error"]
     assert updater.parse_version("1.10.0") > updater.parse_version("1.9.9")
+
+
+def test_gemini_cli_agent(monkeypatch):
+    monkeypatch.setattr(agents, "which", lambda b: f"/bin/{b}")
+    c = agents.build_command("gemini", "fix it", continue_session=True, permission_mode="acceptEdits", model="gemini-2.5-pro")
+    assert c[:3] == ["/bin/gemini", "-p", "fix it"]
+    assert c[c.index("--approval-mode") + 1] == "auto_edit" and c[c.index("--output-format") + 1] == "stream-json"
+    assert c[-2:] == ["--resume", "latest"] and "--model" in c
+    assert agents.build_command("gemini", "x", permission_mode="bypassPermissions")[-1] == "yolo"
+    tf = agents.transform_for("gemini")
+    events = [
+        {"type": "init", "session_id": "s1", "model": "gemini-2.5-pro"},
+        {"type": "message", "role": "user", "content": "fix it"},
+        {"type": "message", "role": "assistant", "content": "I'll update ", "delta": True},
+        {"type": "message", "role": "assistant", "content": "infer.py.", "delta": True},
+        {"type": "tool_use", "tool_name": "replace", "parameters": {"file_path": "infer.py"}},
+        {"type": "tool_result", "status": "success", "output": "1 edit"},
+        {"type": "result", "status": "success", "stats": {"total_tokens": 1234}},
+    ]
+    out = [tf(json.dumps(e)) for e in events]
+    assert "gemini-2.5-pro" in out[0][0] and out[1] is None and out[2] is None and out[3] is None
+    assert out[4] == ["I'll update infer.py.", "⚙ replace · infer.py"]
+    assert out[5] == ["  ↳ 1 edit"] and out[6] == ["✔ done · 1234 tokens"]
+    assert tf("plain warning text") == ["plain warning text"]
+
+
+def test_gemini_agent_needs_a_key(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "which", lambda b: f"/bin/{b}")
+    monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.gemini sign-in either
+    r = client.post("/api/agents/run", json={"agent": "gemini", "cwd": str(tmp_path), "prompt": "hi"})
+    assert r.status_code == 422 and "Gemini API key" in r.json()["detail"]
+    assert any(a["id"] == "gemini" for a in client.get("/api/agents").json())
+
+
+def test_updater_reports_blocked_folder(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    folder = tmp_path / "updates"
+    folder.mkdir()
+
+    def denied(self):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    r = updater.check(str(folder), ext="dmg", current="0.1.0")
+    assert r["blocked"] and not r["available"] and "Privacy & Security" in r["error"]

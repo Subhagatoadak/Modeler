@@ -4,15 +4,17 @@ A desktop studio for open-weight AI models: **download → analyse → plan → 
 
 | | |
 |---|---|
-| **Downloader** | Hugging Face search with per-file selection, or any direct link. Live progress, speed and ETA. Pause / resume at any time; when the internet drops, jobs wait and continue by themselves; unfinished downloads resume after an app restart. SHA-256 verification for Hugging Face files. |
+| **Downloader** | Hugging Face search with per-file selection, or any direct link. Live progress, speed and ETA. Pause / resume at any time; when the internet drops, jobs wait and continue by themselves; unfinished downloads resume after an app restart. Files over 64 MB download over several connections, each resumable on its own. Files already in your Hugging Face cache are linked instead of downloaded. Free disk space is checked before starting. SHA-256 verification for Hugging Face files. |
+| **Library** | Models on disk with a disk-usage bar per drive, quality scores, and **Move to Trash**. |
 | **Analyze (Gemini)** | Reads a model's config and code, checks it against *your* machine and says exactly which files to change, then hands the change list to a coding agent. |
-| **Capacity planner** | Answer a few usage questions (users, speed, context, requests/day, budget) and get memory sizing, a local "does it fit" table per quantization level, and ranked RunPod GPU options with $/hour and $/month. Gemini can turn it into a full plan. |
-| **Code assistant** | Runs **Claude Code** or **OpenAI Codex CLI** inside the model folder with live output. |
-| **Quantize** | MLX (2-8 bit), GGUF (Q2-Q8 via llama.cpp), bitsandbytes NF4/INT8, GPTQ, AWQ, FP8. Generates an editable script and runs it; GPU-only methods produce a script to run on RunPod. |
-| **Distill designer** | Drag-and-drop teacher → student pipelines (logit KD, synthetic data, LoRA, eval, export, quantize) compiled to a runnable PyTorch script. |
-| **Deploy** | One-click local servers (MLX, llama.cpp, vLLM, Ollama) or a vLLM pod on RunPod with a private API key. |
-| **Playground** | Streaming chat against any endpoint with tokens/sec and time-to-first-token. |
-| **Updater** | Checks an updates folder for a newer `Modeler-x.y.z.dmg` / `.AppImage` and installs it with one click. |
+| **Capacity planner** | Answer a few usage questions (users, speed, context, requests/day, budget) and get memory sizing, a local "does it fit" table per quantization level, and ranked RunPod GPU options with $/hour and $/month, including scale-out to several pods and a cost-as-users-grow table. Speed tests on real deployments calibrate it per GPU. Gemini can turn it into a full plan. |
+| **Code assistant** | Runs **Claude Code**, **OpenAI Codex CLI** or **Gemini CLI** inside the model folder with live output. Gemini CLI uses the Gemini API key from Settings. |
+| **Quantize** | MLX (2-8 bit), GGUF (Q2-Q8 via llama.cpp), bitsandbytes NF4/INT8, GPTQ, AWQ, FP8. Generates an editable script and runs it. GPU-only methods (GPTQ, AWQ, FP8, bitsandbytes) run with one click on a **RunPod NVIDIA GPU**: the result downloads back and the pod terminates itself. A **quality check** compares perplexity against the original model. |
+| **Distill designer** | Drag-and-drop teacher → student pipelines (logit KD, synthetic data, LoRA, eval, export, quantize) compiled to a runnable PyTorch script. Run it on this machine or on a **RunPod GPU** (the trained student downloads back). |
+| **Deploy** | One-click local servers (MLX, llama.cpp, vLLM, Ollama) or vLLM pods on RunPod with a private API key. Add or remove replicas on a running deployment, or let autoscaling follow vLLM's queue. Finds pre-quantized AWQ/GPTQ repos when the plan says INT4. **Speed test** measures real tok/s and time to first token under load. |
+| **Cost guard** | Live spend for the month, idle auto-stop per deployment (default 30 min), and a monthly budget that blocks launches and, if you choose, terminates every pod when it is used up. |
+| **Playground** | Streaming chat against any endpoint with tokens/sec and time-to-first-token, or **A/B**: the same prompt to two endpoints side by side, with votes. |
+| **Updater** | Checks an updates folder, and optionally a GitHub repo's releases, for a newer `Modeler-x.y.z.dmg` / `.AppImage`; downloads it (resumable) and installs it with one click. |
 
 ## Run from source
 
@@ -39,7 +41,15 @@ scripts/build_linux.sh            # → dist/Modeler-<version>-<arch>.AppImage
 
 `.github/workflows/build.yml` runs the tests, builds the Linux (x86_64 + arm64) and macOS artifacts, and attaches them to a GitHub release when you push a `v*` tag.
 
-The DMG is ad-hoc signed. That's fine on your own Mac; to give it to other people you need a Developer ID certificate and notarization.
+Without extra setup the DMG is ad-hoc signed: fine on your own Mac, but other Macs show a Gatekeeper warning. To sign and notarize (needs a paid Apple Developer account):
+
+```bash
+xcrun notarytool store-credentials modeler      # once: Apple ID, team ID, app-specific password
+MODELER_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+MODELER_NOTARY_PROFILE=modeler scripts/build_macos.sh
+```
+
+In GitHub Actions, add the repository secrets `MACOS_CERT_P12` (base64 of the .p12), `MACOS_CERT_PASSWORD`, `MODELER_SIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`; the macOS job then signs and notarizes. Hardened-runtime entitlements are in `packaging/entitlements.plist`.
 
 ## Shipping an update to yourself
 
@@ -47,14 +57,16 @@ The DMG is ad-hoc signed. That's fine on your own Mac; to give it to other peopl
 2. `scripts/build_macos.sh 0.2.0` (any higher version).
 3. The running app shows **"Modeler v0.2.0 is available"**. Click **Update & restart**.
 
-The app looks in the folder set under **Settings → Updates** (default: this repo's `dist/`). It picks the newest `Modeler-<version>*.dmg` (or `.AppImage` on Linux) that is newer than the running version. It then quits, replaces itself and reopens. Downloads that were running pick up where they left off.
+To update from GitHub instead, set **Settings → Updates → GitHub repository** (`owner/name`). The app checks the latest release, downloads the asset for your platform into the updates folder, and then offers **Update & restart**.
+
+The app looks in the folder set under **Settings → Updates** (default: `~/Modeler-updates`; the build script copies each DMG there). Don't use a folder inside `~/Documents`, `~/Desktop` or `~/Downloads`: macOS blocks apps from reading those unless you grant access in System Settings → Privacy & Security → Files and Folders. It picks the newest `Modeler-<version>*.dmg` (or `.AppImage` on Linux) that is newer than the running version. It then quits, replaces itself and reopens. Downloads that were running pick up where they left off.
 
 ## Keys
 
-Settings → API keys (stored in `~/.modeler/settings.json`, mode 600):
+Settings → API keys. They are stored in the **macOS Keychain** (or the Linux Secret Service when one is running); otherwise in `~/.modeler/settings.json`, mode 600. Keys already in settings.json move to the Keychain on first launch.
 
 - **Hugging Face token**: gated or private models.
-- **Gemini API key**: analysis and capacity plans (aistudio.google.com/apikey).
+- **Gemini API key**: analysis, capacity plans and the Gemini CLI coding agent (aistudio.google.com/apikey).
 - **RunPod API key**: live GPU prices and one-click pods.
 
 Environment variables `HF_TOKEN`, `GEMINI_API_KEY` and `RUNPOD_API_KEY` also work.
@@ -63,7 +75,10 @@ Environment variables `HF_TOKEN`, `GEMINI_API_KEY` and `RUNPOD_API_KEY` also wor
 
 - The UI talks to a local server bound to `127.0.0.1`. Every API call needs a per-launch random token, so other websites and apps can't drive it.
 - Python tools (MLX, vLLM, llm-compressor, transformers) are fetched on demand with `uv` / `uvx`, so the app itself stays small.
-- Capacity figures are first-order estimates: memory is exact arithmetic, speed assumes memory-bandwidth-bound decoding. GPU prices are approximate until refreshed with your RunPod key.
+- Capacity figures are first-order estimates: memory is exact arithmetic, speed assumes memory-bandwidth-bound decoding. GPU prices are approximate until refreshed with your RunPod key. A speed test plus **Calibrate planner** replaces the estimate with your measured speed for that GPU.
+- RunPod jobs (quantize/distill): the pod boots a stock PyTorch CUDA image, gets the job's scripts in its environment, and serves its log and result only behind a random token over RunPod's HTTPS proxy. Each job has a **max-hours limit** after which the pod is terminated even if it hangs, and it counts toward your monthly budget. Models and datasets must come from Hugging Face (gated ones use your HF token). If the download back fails, the pod is kept until its limit so you can resume on the Downloads page. Running jobs show on the Deploy page with a link to their log.
+- Spend is computed from each pod's launch price and lifetime (RunPod bills from creation to termination). Check runpod.io for exact billing.
+- Quality check: perplexity on a built-in English passage, second half of each 256-token window, the same method as `llama-perplexity`. GGUF uses llama.cpp, other formats MLX (Apple) or PyTorch. Different runtimes differ slightly even for identical weights, and the app warns when they're mixed.
 
 ## Tests
 
@@ -71,4 +86,4 @@ Environment variables `HF_TOKEN`, `GEMINI_API_KEY` and `RUNPOD_API_KEY` also wor
 uv run pytest -q
 ```
 
-The tests use a local HTTP server only: they simulate dropped connections, servers that ignore Range requests, outages, checksum failures and app restarts. They make no cloud or RunPod calls.
+The tests use a local HTTP server only: they simulate dropped connections, servers that ignore Range requests, outages, checksum failures and app restarts. They make no cloud or RunPod calls (RunPod, GitHub, LLM endpoints and the keychain are all faked).

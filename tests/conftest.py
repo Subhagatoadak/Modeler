@@ -10,6 +10,8 @@ import pytest
 def isolated_home(tmp_path, monkeypatch):
     """Never touch the real ~/.modeler during tests."""
     monkeypatch.setenv("MODELER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MODELER_SECRET_STORE", "file")  # never read or write the real keychain
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf-cache"))  # never link from the real HF cache
     for k in ("HF_TOKEN", "GEMINI_API_KEY", "RUNPOD_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     yield
@@ -21,6 +23,7 @@ class FileServer:
     def __init__(self):
         self.files: dict[str, bytes] = {}
         self.drop_after: dict[str, int] = {}  # path -> bytes to send before dropping (once)
+        self.drop_range: dict[tuple[str, str], int] = {}  # (path, Range header) -> bytes before dropping (once)
         self.ignore_range = False
         self.status: dict[str, int] = {}
         self.requests: list[tuple[str, str | None]] = []
@@ -41,23 +44,27 @@ class FileServer:
                     self.send_response(404)
                     self.end_headers()
                     return
-                start = 0
+                start, end = 0, len(data) - 1
                 rng = self.headers.get("Range")
                 if rng and not outer.ignore_range:
-                    start = int(rng.split("=")[1].split("-")[0])
+                    a, _, b = rng.split("=")[1].partition("-")
+                    start = int(a)
+                    end = min(int(b), len(data) - 1) if b else len(data) - 1
                     if start >= len(data):
                         self.send_response(416)
                         self.send_header("Content-Range", f"bytes */{len(data)}")
                         self.end_headers()
                         return
                     self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
                 else:
                     self.send_response(200)
-                body = data[start:]
+                body = data[start:end + 1]
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 cut = outer.drop_after.pop(self.path, None)
+                if cut is None:
+                    cut = outer.drop_range.pop((self.path, rng), None)
                 if cut is not None:
                     self.wfile.write(body[:cut])
                     self.wfile.flush()

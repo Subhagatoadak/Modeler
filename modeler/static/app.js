@@ -23,7 +23,7 @@ const NAV = [
   { id: "library", label: "Library", icon: "library", sub: "Models on this machine" },
   { group: "Intelligence" },
   { id: "analyze", label: "Analyze & Plan", icon: "chart", sub: "Gemini analysis · capacity planning · RunPod sizing" },
-  { id: "assistant", label: "Code Assistant", icon: "code", sub: "Claude Code / Codex edit model code in place" },
+  { id: "assistant", label: "Code Assistant", icon: "code", sub: "Claude Code / Codex / Gemini CLI edit model code in place" },
   { group: "Build & Ship" },
   { id: "quantize", label: "Quantize", icon: "layers", sub: "MLX · GGUF · GPTQ · AWQ · FP8 · NF4" },
   { id: "designer", label: "Distill Designer", icon: "flow", sub: "Design a knowledge-distillation pipeline visually" },
@@ -129,7 +129,7 @@ async function viewHome(root) {
       ${[
         ["discover", "search", "", "Download from Hugging Face", "Search, choose exact files (e.g. one GGUF quant), resumable."],
         ["analyze", "sparkles", "cyan", "Will it run here?", "Gemini reads the code and tells you exactly what to change."],
-        ["assistant", "code", "pink", "Edit with Claude / Codex", "Let a coding agent apply the changes for you."],
+        ["assistant", "code", "pink", "Edit with Claude / Codex / Gemini", "Let a coding agent apply the changes for you."],
         ["deploy", "rocket", "green", "One-click deploy", "MLX / llama.cpp / vLLM locally, or vLLM on RunPod."],
         ["quantize", "layers", "amber", "Quantize", "Shrink models to fit: MLX 4-bit, GGUF Q4_K_M, AWQ, FP8…"],
         ["designer", "flow", "", "Distillation designer", "Drag teacher → student pipelines, compile to code."],
@@ -354,7 +354,7 @@ async function viewDownloads(root, ctx) {
           const fp = f.size ? (100 * f.downloaded) / f.size : f.status === "done" ? 100 : 0;
           return `<div class="dl-file"><span class="mono ellipsis">${esc(f.rel_path)}</span>
             <div class="progress thin ${f.status === "done" ? "done" : f.status === "error" ? "err" : ""}"><i style="width:${fp}%"></i></div>
-            <span style="text-align:right">${f.status === "error" ? `<span style="color:var(--red)">${esc(f.error || "error")}</span>` : fmtBytes(f.size)}</span></div>`;
+            <span style="text-align:right">${f.status === "error" ? `<span style="color:var(--red)">${esc(f.error || "error")}</span>` : f.reused ? '<span class="pill green" title="Linked from your Hugging Face cache - no download needed">from HF cache</span>' : `${f.segments ? `<span class="dim">${f.segments.length} connections · </span>` : ""}${fmtBytes(f.size)}`}</span></div>`;
         }).join("")}</div>
       </div>`;
     }).join("");
@@ -384,14 +384,17 @@ function openUseMenu(m) {
   const { el, close } = openModal(`
     <h2>${esc(m.name)}</h2><div class="muted mono small">${esc(m.path)}</div>
     <div class="grid g3 mt">
-      ${[["analyze", "sparkles", "", "Analyze", "Gemini: will it run here?"], ["assistant", "code", "pink", "Edit code", "Claude Code / Codex"],
+      ${[["analyze", "sparkles", "", "Analyze", "Gemini: will it run here?"], ["assistant", "code", "pink", "Edit code", "Claude Code / Codex / Gemini"],
          ["quantize", "layers", "amber", "Quantize", "MLX / GGUF / AWQ…"], ["deploy", "rocket", "green", "Deploy", "Serve locally"],
-         ["capacity", "chart", "cyan", "Plan capacity", "RunPod sizing"], ["reveal", "folder", "", "Show in folder", "Open in Finder"]]
+         ["capacity", "chart", "cyan", "Plan capacity", "RunPod sizing"], ["quality", "gauge", "cyan", "Check quality", "Compare with the original"],
+         ["reveal", "folder", "", "Show in folder", "Open in Finder"], ...(m.library ? [["trash", "trash", "red", "Move to Trash", "Frees " + fmtBytes(m.size)]] : [])]
         .map(([a, ic, c, t, d]) => `<div class="card hover action-card" data-u="${a}"><div class="ic ${c}">${icon(ic)}</div><h3>${t}</h3><div class="desc" style="margin:0">${d}</div></div>`).join("")}
     </div>`);
   $$("[data-u]", el).forEach((c) => (c.onclick = () => {
     const a = c.dataset.u; close();
     if (a === "reveal") return api("/api/reveal", { method: "POST", body: { path: m.path } });
+    if (a === "quality") return openQualityCheck({ candidate: m.path });
+    if (a === "trash") return trashModel(m, m.onChange);
     if (a === "analyze") return go("analyze", { tab: "run", path: m.path });
     if (a === "capacity") return go("analyze", { tab: "capacity", path: m.path });
     go(a, { path: m.path, repo: m.repo });
@@ -403,19 +406,73 @@ async function viewLibrary(root, ctx) {
   ctx.actions(`<button class="btn" id="libRefresh">${icon("refresh")} Rescan</button>`);
   const render = async () => {
     root.innerHTML = `<div class="grid auto">${Array.from({ length: 6 }, () => '<div class="skeleton" style="height:150px"></div>').join("")}</div>`;
-    const items = await loadLibrary();
+    const [items, disk] = await Promise.all([loadLibrary(), api("/api/library/disk").catch(() => null)]);
     if (!items.length) { root.innerHTML = empty("library", "Your library is empty", `Models downloaded to <span class="mono">${esc(S.settings?.download_dir || "")}</span> appear here.`); return; }
-    root.innerHTML = `<div class="grid auto">${items.map((m, i) => `
+    const q = disk?.quality || {};
+    const drives = (disk?.drives || []).map((d) => {
+      const used = d.total - d.free, pctModels = (100 * d.models_bytes) / d.total, pctOther = (100 * (used - d.models_bytes)) / d.total;
+      return `<div class="grow" style="min-width:260px"><div class="row between small"><span class="mono ellipsis dim">${esc(d.roots.join(", "))}</span><span><b>${fmtBytes(d.free)}</b> free of ${fmtBytes(d.total)}</span></div>
+        <div class="membar mt-s" style="height:12px"><i style="width:${pctModels}%;background:#8b5cf6"></i><i style="width:${Math.max(0, pctOther)}%;background:#3a3f5c"></i></div>
+        <div class="legend"><span style="--c:#8b5cf6">Models ${fmtBytes(d.models_bytes)}</span><span style="--c:#3a3f5c">Everything else ${fmtBytes(Math.max(0, used - d.models_bytes))}</span><span style="--c:rgba(255,255,255,.08)">Free ${fmtBytes(d.free)}</span></div></div>`;
+    }).join("");
+    root.innerHTML = `${disk ? `<div class="card mb"><div class="row between"><h3>${icon("disk")} Disk usage</h3><span class="muted small">${disk.count} models · ${fmtBytes(disk.models_bytes)}</span></div><div class="row mt-s" style="gap:28px;align-items:flex-start">${drives}</div></div>` : ""}
+    <div class="grid auto">${items.map((m, i) => `
       <div class="card hover model-card" data-i="${i}">
-        <div class="row between"><div class="name">${esc(m.name)}</div>${m.partial ? '<span class="pill amber">partial</span>' : ""}</div>
+        <div class="row between"><div class="name">${esc(m.name)}</div><div class="row" style="gap:6px">${q[m.path]?.score != null ? `<span class="pill ${q[m.path].score >= 97 ? "green" : q[m.path].score >= 90 ? "amber" : "red"}" title="Perplexity ${q[m.path].candidate_ppl?.toFixed(2)} vs ${q[m.path].baseline_ppl?.toFixed(2)} for the original">${q[m.path].score}% quality</span>` : ""}${m.partial ? '<span class="pill amber">partial</span>' : ""}<button class="btn icon ghost sm" data-trash="${i}" title="Move to Trash">${icon("trash")}</button></div></div>
         <div class="dim small mono ellipsis">${esc(m.path)}</div>
         <div class="chips">${m.formats.map(fmtBadge).join("")}${m.has_code ? '<span class="pill pink">custom code</span>' : ""}${m.repo ? `<span class="pill">${esc(m.repo)}</span>` : ""}</div>
         <div class="meta"><span>${icon("disk")}${fmtBytes(m.size)}</span>${m.gguf_files.length ? `<span>${m.gguf_files.length} gguf</span>` : ""}<span>${esc(ago(m.modified))}</span></div>
       </div>`).join("")}</div>`;
-    $$(".model-card", root).forEach((c) => (c.onclick = () => openUseMenu(items[+c.dataset.i])));
+    $$(".model-card", root).forEach((c) => (c.onclick = () => openUseMenu({ ...items[+c.dataset.i], library: true, onChange: render })));
+    $$("[data-trash]", root).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); trashModel(items[+b.dataset.trash], render); }));
   };
   $("#libRefresh").onclick = render;
   await render();
+}
+
+async function trashModel(m, after) {
+  const ok = await confirmModal("Move to Trash?", `<b>${esc(m.name)}</b> (${fmtBytes(m.size)}) moves to the Trash. You can restore it from there until you empty the Trash.<div class="mono small dim mt-s">${esc(m.path)}</div>`, "Move to Trash", true);
+  if (!ok) return;
+  try { await api("/api/library/trash", { method: "POST", body: { path: m.path } }); toast(`${m.name} moved to the Trash - ${fmtBytes(m.size)} freed`, "ok"); after?.(); }
+  catch (e) { toastErr(e); }
+}
+
+function qualityVerdict(r) {
+  if (r?.score == null) return "";
+  const tone = r.score >= 97 ? "green" : r.score >= 90 ? "amber" : "red";
+  const words = r.score >= 97 ? "practically lossless" : r.score >= 90 ? "small, usually acceptable loss" : "noticeable loss - try a higher-bit quant";
+  return `<div class="row mt" style="gap:16px;align-items:center"><div class="stat"><div class="v" style="color:var(--${tone})">${r.score}%</div><div class="s">of the original's quality</div></div>
+    <div class="small muted">Perplexity <b style="color:var(--text)">${r.candidate_ppl.toFixed(3)}</b> vs <b style="color:var(--text)">${r.baseline_ppl.toFixed(3)}</b> for the original (+${r.ppl_increase_pct}%). Lower is better. <span class="pill ${tone}">${words}</span></div></div>`;
+}
+
+async function openQualityCheck({ baseline = "", candidate = "" } = {}) {
+  const lib = await loadLibrary();
+  const extra = (sel) => (sel && !lib.some((m) => m.path === sel) ? `<option value="${esc(sel)}" selected>${esc(sel.split("/").pop())}</option>` : "");
+  const opts = (sel) => `<option value="">Choose…</option>${extra(sel)}${lib.map((m) => `<option value="${esc(m.path)}" ${m.path === sel ? "selected" : ""}>${esc(m.name)} · ${m.formats.join("/")} · ${fmtBytes(m.size)}</option>`).join("")}`;
+  const { el } = openModal(`<div class="row between"><h2>${icon("gauge")} Quality check</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+    <div class="desc">Measures perplexity (how surprised the model is by a fixed English text) for the original and the new model. Same text, same method, so the difference shows what quantizing or distilling cost. Takes 1-10 minutes; the first run installs the tools.</div>
+    <div class="grid g2 mt"><label class="field">Original model<select id="qcBase">${opts(baseline)}</select></label>
+      <label class="field">New model (quantized / distilled)<select id="qcCand">${opts(candidate)}</select></label></div>
+    <div class="row mt" style="justify-content:flex-end"><button class="btn primary" id="qcGo">${icon("gauge")} Run check</button></div>
+    <div id="qcNotes"></div><div id="qcRes"></div><div id="qcCon" class="mt" style="display:none">${consoleHTML("Quality check")}</div>`);
+  $("#qcGo", el).onclick = async () => {
+    const b = $("#qcBase", el).value, c = $("#qcCand", el).value;
+    if (!b || !c) return toast("Choose both models");
+    if (b === c) return toast("Choose two different models");
+    try {
+      const r = await api("/api/quality", { method: "POST", body: { baseline: b, candidate: c } });
+      $("#qcGo", el).disabled = true;
+      $("#qcNotes", el).innerHTML = r.notes.map((n) => `<div class="pill amber mt-s">${esc(n)}</div>`).join("");
+      $("#qcCon", el).style.display = "";
+      $("#qcCon .console-body", el).style.height = "220px";
+      attachConsole($("#qcCon", el), r.job.id, { title: r.job.title, onDone: async (st) => {
+        $("#qcGo", el).disabled = false;
+        const res = await api(`/api/quality/${r.job.id}`).catch(() => null);
+        if (st === "succeeded" && res?.score != null) { $("#qcRes", el).innerHTML = qualityVerdict(res); toast(`Quality: ${res.score}% of the original`, "ok"); }
+        else toast("Quality check failed - see the log", "err");
+      } });
+    } catch (e) { toastErr(e); }
+  };
 }
 
 // ======================================================================= ANALYZE & PLAN
@@ -493,6 +550,28 @@ async function viewAnalyze(root) {
   show(tab);
 }
 
+function scalingCard(sc) {
+  if (!sc || !sc.option) return "";
+  const o = sc.option;
+  const shapeLabel = (s) => `${s.replicas > 1 ? `${s.replicas} pods × ` : "1 pod × "}${s.gpus_per_replica > 1 ? `${s.gpus_per_replica}× ` : ""}${esc(s.gpu)}`;
+  const shapes = [...(sc.shapes || [])].sort((a, b) => a.gpus_per_replica - b.gpus_per_replica);
+  const maxCost = Math.max(...sc.curve.map((r) => r.price_hr), 0.01);
+  return `<div class="card mt">
+    <div class="row between"><h3>${icon("layers")} Horizontal scaling</h3><span class="pill cyan">${o.max_users_per_replica} users / replica</span></div>
+    <div class="desc">One replica = ${o.gpus_per_replica > 1 ? `${o.gpus_per_replica}× ` : ""}${esc(o.gpu)} (${esc(o.precision.toUpperCase())}). Add identical replicas behind a round-robin load balancer as users grow; Modeler launches them together from the Deploy page.</div>
+    ${shapes.length > 1 ? `<div class="dim small mt">SCALE UP vs SCALE OUT (same GPU, same precision, your user count)</div>
+    <div class="table-wrap mt-s"><table><thead><tr><th>Shape</th><th>GPUs</th><th>Users / replica</th><th>Tok/s per user</th><th>$/hr</th><th>Monthly</th><th></th></tr></thead><tbody>
+      ${shapes.map((s) => `<tr><td><b>${shapeLabel(s)}</b></td><td>${s.total_gpus}</td><td>${s.max_users_per_replica}</td><td>${s.per_user_tps.toFixed(0)}</td><td>${money(s.price_hr)}</td><td>${money(s.monthly_cost)}</td>
+        <td>${s.gpus_per_replica === o.gpus_per_replica && s.replicas === o.replicas ? '<span class="pill green">picked</span>' : ""}</td></tr>`).join("")}
+    </tbody></table></div>` : ""}
+    <div class="dim small mt">COST AS USERS GROW</div>
+    <div class="table-wrap mt-s"><table><thead><tr><th>Concurrent users</th><th>Replicas</th><th>GPUs</th><th>$/hr</th><th>Monthly</th><th style="width:30%"></th></tr></thead><tbody>
+      ${sc.curve.map((r) => `<tr ${r.current ? 'style="background:rgba(139,92,246,.12)"' : ""}><td><b>${fmtNum(r.users)}</b>${r.current ? ' <span class="pill violet">you</span>' : ""}</td><td>${r.replicas}</td><td>${r.gpus}</td><td>${money(r.price_hr)}</td><td>${money(r.monthly_cost)}</td>
+        <td><div class="membar"><i style="width:${Math.max(2, (100 * r.price_hr) / maxCost)}%;background:linear-gradient(90deg,#8b5cf6,#22d3ee)"></i></div></td></tr>`).join("")}
+    </tbody></table></div>
+  </div>`;
+}
+
 function fitTable(local) {
   if (!local?.rows?.length) return "";
   const max = Math.max(...local.rows.map((r) => r.need_gb), local.usable_gb);
@@ -510,7 +589,7 @@ async function renderRunHere(box, h) {
     <div class="grid" style="grid-template-columns: 380px 1fr; align-items:start">
       <div class="card glow col" style="gap:14px">
         <h3>Quick analysis with Gemini</h3>
-        <div class="desc" style="margin:0">Reads the model's config and code, checks it against your hardware, and tells you exactly what to change, then hands the job to Claude Code or Codex.</div>
+        <div class="desc" style="margin:0">Reads the model's config and code, checks it against your hardware, and tells you exactly what to change, then hands the job to Claude Code, Codex or Gemini CLI.</div>
         ${modelSourceHTML("rh")}
         <label class="field">Anything specific? <span class="hint">optional</span><textarea id="rhQ" rows="3" placeholder="e.g. I want 30 tok/s with 16k context, or: make inference.py work on Apple Silicon"></textarea></label>
         <button class="btn primary lg" id="rhGo">${icon("sparkles")} Analyze</button>
@@ -579,8 +658,8 @@ function renderPlan(out, plan, model) {
     if (!o) return "";
     return `<div class="card pick ${key === "best_value" ? "glow" : ""}">
       <div class="label" style="color:${color}">${label}</div>
-      <div class="gpu">${o.count > 1 ? `${o.count}× ` : ""}${esc(o.gpu)}</div>
-      <div class="muted small">${o.vram_gb} GB VRAM · ${esc(o.precision.toUpperCase())}${o.replicas > 1 ? ` · ${o.replicas} replicas` : ""}</div>
+      <div class="gpu">${o.replicas > 1 ? `${o.replicas} pods × ` : ""}${o.count > 1 ? `${o.count}× ` : ""}${esc(o.gpu)}</div>
+      <div class="muted small">${o.vram_gb} GB VRAM · ${esc(o.precision.toUpperCase())}${!training && o.replicas ? ` · ${esc(o.strategy || "")}` : ""}</div>
       <div class="row between mt" style="align-items:flex-end">
         <div class="price">${money(o.price_hr)}<small>/hr</small></div>
         <div style="text-align:right" class="small muted">${training ? `${fmtDur(o.train_hours * 3600)} · <b style="color:var(--text)">${money(o.job_cost)}</b> total` : `${o.per_user_tps.toFixed(0)} tok/s/user<br><b style="color:var(--text)">${money(o.monthly_cost)}</b>/mo`}</div>
@@ -606,9 +685,10 @@ function renderPlan(out, plan, model) {
     <div class="section-title">RunPod recommendation</div>
     <div class="grid g3">${pickCard("best_value", "★ Best value", "var(--green)")}${pickCard("best_quality", "◆ Best quality (BF16)", "var(--violet)")}${pickCard("fastest", "⚡ Fastest", "var(--cyan)")}${pickCard("closest", "Closest match (misses target)", "var(--amber)")}</div>
     ${!Object.keys(plan.picks).length ? `<div class="card">${empty("cloud", "Nothing fits", "Even 8 GPUs can't hold this config - lower the context/users or use quantization.")}</div>` : ""}
+    ${scalingCard(plan.scaling)}
     <div class="card mt"><div class="row between"><h3>All options</h3><span class="dim small">sorted: meets target, then price</span></div>
       <div class="table-wrap mt-s" style="max-height:360px"><table><thead><tr><th>GPU</th><th>Precision</th><th>Need / VRAM</th>${training ? "<th>Train time</th><th>Job cost</th>" : "<th>Tok/s per user</th><th>TTFT</th><th>Monthly</th>"}<th>$/hr</th><th></th></tr></thead><tbody>
-      ${plan.options.map((o) => `<tr><td><b>${o.count > 1 ? o.count + "× " : ""}${esc(o.gpu)}</b></td><td>${esc(o.precision)}</td><td>${fmtGB(o.need_gb)} / ${o.vram_gb} GB</td>
+      ${plan.options.map((o) => `<tr><td><b>${o.replicas > 1 ? o.replicas + " pods × " : ""}${o.count > 1 ? o.count + "× " : ""}${esc(o.gpu)}</b></td><td>${esc(o.precision)}</td><td>${fmtGB(o.need_gb)} / ${o.vram_gb} GB</td>
         ${training ? `<td>${fmtDur(o.train_hours * 3600)}</td><td>${money(o.job_cost)}</td>` : `<td>${o.per_user_tps.toFixed(0)}</td><td>${(o.ttft_s * 1000).toFixed(0)} ms</td><td>${money(o.monthly_cost)}</td>`}
         <td>${money(o.price_hr)}</td><td>${o.meets_target ? '<span class="pill green">meets</span>' : '<span class="pill amber">slow</span>'}</td></tr>`).join("")}
       </tbody></table></div>
@@ -621,7 +701,8 @@ function renderPlan(out, plan, model) {
     </div>`;
   $$("[data-deploy]", out).forEach((b) => (b.onclick = () => {
     const o = plan.picks[b.dataset.deploy];
-    go("deploy", { runpodRepo: model.repo || "", gpu: o.gpu_id, count: o.count, precision: o.precision, price: o.price_hr, ctx: u.context_tokens });
+    go("deploy", { runpodRepo: model.repo || "", gpu: o.gpu_id, count: o.count, precision: o.precision, price: o.price_hr, ctx: u.context_tokens, replicas: training ? 1 : o.replicas || 1,
+      expected: training ? null : { per_user_tps: o.per_user_tps, ttft_s: o.ttft_s, users_per_replica: o.users_per_replica, max_users_per_replica: o.max_users_per_replica, precision: o.precision, gpu_id: o.gpu_id, prompt_tokens: u.prompt_tokens, output_tokens: u.output_tokens } });
   }));
   $("#gGo", out).onclick = async () => {
     const g = $("#gOut", out);
@@ -644,16 +725,16 @@ async function viewAssistant(root) {
       <div class="col" style="gap:18px">
         <div class="card glow col" style="gap:14px">
           <h3>Coding agent</h3>
-          <div class="grid g2">${agents.map((a) => `<div class="card hover method ${a.id === def.id ? "on" : ""} ${a.installed ? "" : "off"}" data-agent="${a.id}" style="padding:14px">
+          <div class="col" style="gap:8px">${agents.map((a) => `<div class="card hover method ${a.id === def.id ? "on" : ""} ${a.installed ? "" : "off"}" data-agent="${a.id}" style="padding:12px 14px">
             <div class="row between"><b>${esc(a.label)}</b>${a.installed ? '<span class="pill green">ready</span>' : '<span class="pill">not installed</span>'}</div>
-            ${a.installed ? "" : `<div class="dim small mt-s mono">${esc(a.install)}</div>`}</div>`).join("")}</div>
+            ${a.installed ? "" : `<div class="dim small mt-s mono" style="white-space:normal">${esc(a.install)}</div>`}</div>`).join("")}</div>
           ${modelSourceHTML("as", { allowRepo: false, label: "Working folder (the model / project to edit)" })}
           <label class="field">What should it do?<textarea id="asPrompt" rows="8" placeholder="e.g. Make inference.py run on Apple Silicon: use MPS instead of CUDA, drop flash-attn, load in float16.">${esc(h.prompt || "")}</textarea></label>
           <div class="chips">${["Make it run on Apple Silicon (MPS)", "Add an OpenAI-compatible server script", "Write a README with run instructions", "Add 4-bit loading to reduce memory", "Fix the errors from the last run"].map((t) => `<button class="chip" data-tpl>${t}</button>`).join("")}</div>
           <div class="row wrap">
             <label class="check"><input type="checkbox" id="asCont"> Continue last session</label>
-            <label class="check" id="permWrap">Permissions <select id="asPerm" style="width:auto;padding:4px 8px">
-              ${["acceptEdits", "default", "plan", "bypassPermissions"].map((m) => `<option ${m === settings.claude_permission_mode ? "selected" : ""}>${m}</option>`).join("")}</select></label>
+            <label class="check" id="permWrap" style="${def.id === "codex" ? "display:none" : ""}">Permissions <select id="asPerm" style="width:auto;padding:4px 8px">
+              ${PERM_MODES.map(([m, l]) => `<option value="${m}" ${m === settings.claude_permission_mode ? "selected" : ""}>${l}</option>`).join("")}</select></label>
           </div>
           <button class="btn primary lg" id="asRun">${icon("send")} Run agent</button>
         </div>
@@ -668,7 +749,7 @@ async function viewAssistant(root) {
     const a = agents.find((x) => x.id === c.dataset.agent);
     if (!a.installed) return toast(`Install first: ${a.install}`, "err", 8000);
     agent = a.id; $$("[data-agent]", root).forEach((x) => x.classList.toggle("on", x === c));
-    $("#permWrap", root).style.display = agent === "claude" ? "" : "none";
+    $("#permWrap", root).style.display = agent === "codex" ? "none" : "";
   }));
   $$("[data-tpl]", root).forEach((c) => (c.onclick = () => { const t = $("#asPrompt", root); t.value = (t.value ? t.value + "\n" : "") + c.textContent; }));
   $$("[data-job]", root).forEach((r) => (r.onclick = () => attachConsole($("#asConsole", root), r.dataset.job)));
@@ -682,7 +763,72 @@ async function viewAssistant(root) {
   };
 }
 
+// shared by Claude Code (--permission-mode) and Gemini CLI (--approval-mode); Codex always runs --full-auto
+const PERM_MODES = [["acceptEdits", "Edit files, no shell"], ["default", "Ask (Claude) / edit files (Gemini)"], ["plan", "Plan only, no changes"], ["bypassPermissions", "Everything, incl. shell (careful)"]];
+
 // ======================================================================= QUANTIZE
+// Run a GPU-only job (quantization or distillation) on a RunPod pod; the result downloads back automatically.
+async function openCloudRun({ kind, method = "", repo = "", options = {}, pipeline = null, title, onJob }) {
+  const { el, close } = openModal(`
+    <div class="row between"><h2>${icon("cloud")} ${esc(title || "Run on RunPod")}</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+    <div class="muted small mt-s">Starts an NVIDIA GPU pod, runs the job there, streams its log here, downloads the result and then
+      <b>terminates the pod</b>. You pay only while it runs.</div>
+    <div class="col mt" style="gap:12px">
+      ${kind === "quantize" ? `<label class="field">Hugging Face repo<input id="crRepo" value="${esc(repo)}" placeholder="org/model - the pod downloads it from the Hub"><span class="hint">Original (unquantized) weights. Gated models use your HF token from Settings.</span></label>` : ""}
+      <div id="crBody"><div class="muted small row"><span class="spinner"></span> Estimating GPU memory and time…</div></div>
+    </div>`);
+  const repoInput = $("#crRepo", el);
+  let sug = null;
+  const load = async () => {
+    const body = kind === "quantize" ? { kind, method, repo: repoInput.value.trim() } : { kind, pipeline };
+    try { sug = await api("/api/cloudrun/suggest", { method: "POST", body }); }
+    catch (e) { $("#crBody", el).innerHTML = `<div class="pill red">${esc(e.message)}</div>`; return; }
+    render();
+  };
+  const price = (o, cloud) => (cloud === "COMMUNITY" && o.community_price_hr ? o.community_price_hr : o.price_hr);
+  const render = () => {
+    const o = sug.options;
+    $("#crBody", el).innerHTML = `
+      ${sug.has_key ? "" : `<div class="pill amber mb">Add your RunPod API key in Settings first</div>`}
+      <div class="muted small mb">~${sug.params_b}B parameters → needs about <b>${sug.vram_gb} GB</b> of GPU memory · estimated <b>${sug.hours < 1 ? Math.round(sug.hours * 60) + " min" : sug.hours + " h"}</b> (rough)</div>
+      <div class="grid g2" style="gap:12px">
+        <label class="field">GPU<select id="crGpu">${o.map((g, i) => `<option value="${i}">${g.count > 1 ? g.count + "× " : ""}${esc(g.name)} · ${g.vram_gb} GB · $${g.price_hr.toFixed(2)}/hr</option>`).join("") || "<option disabled>No GPU in the catalogue is big enough</option>"}</select></label>
+        <label class="field">Cloud<select id="crCloud"><option value="SECURE">Secure cloud</option><option value="COMMUNITY">Community cloud (cheaper)</option></select></label>
+        <label class="field">Stop after at most (hours)<input id="crMax" type="number" min="0.25" step="0.25" value="${Math.max(1, Math.ceil(sug.hours * 2 + 0.5))}"><span class="hint">Safety limit: the pod is terminated even if the job hangs.</span></label>
+        <label class="field">Download result to<div class="input-group"><input id="crDest" value="${esc(sug.dest)}"><button class="btn" id="crPick">${icon("folder")}</button></div></label>
+      </div>
+      <div class="row mt"><div class="muted small grow" id="crCost"></div><button class="btn" data-close>Cancel</button><button class="btn primary" id="crGo" ${o.length && sug.has_key ? "" : "disabled"}>${icon("rocket")} Start pod</button></div>`;
+    bindPicker($("#crPick", el), $("#crDest", el));
+    const cost = () => {
+      const g = o[+$("#crGpu", el).value]; if (!g) return;
+      const p = price(g, $("#crCloud", el).value), maxH = +$("#crMax", el).value || 0;
+      $("#crCost", el).innerHTML = `$${p.toFixed(2)}/hr · expected ≈ <b>$${(p * sug.hours).toFixed(2)}</b> · never more than $${(p * maxH).toFixed(2)}`;
+      $("#crGo", el).innerHTML = `${icon("rocket")} Start pod · $${p.toFixed(2)}/hr`;
+    };
+    ["#crGpu", "#crCloud", "#crMax"].forEach((x) => ($(x, el).oninput = cost));
+    cost();
+    $("#crGo", el).onclick = async () => {
+      const g = o[+$("#crGpu", el).value], cloud = $("#crCloud", el).value;
+      const body = { gpu_id: g.gpu_id, gpu_count: g.count, cloud_type: cloud, max_hours: +$("#crMax", el).value,
+        price_hr: price(g, cloud), out_dir: $("#crDest", el).value.trim(), volume_gb: sug.volume_gb };
+      $("#crGo", el).disabled = true;
+      try {
+        const r = kind === "quantize"
+          ? await api("/api/cloudrun/quantize", { method: "POST", body: { ...body, method, repo: repoInput.value.trim(), options } })
+          : await api("/api/cloudrun/distill", { method: "POST", body: { ...body, pipeline } });
+        close();
+        toast("Pod starting - follow the log; the pod stops by itself when the result is downloaded", "ok", 6000);
+        onJob?.(r.job);
+      } catch (e) { $("#crGo", el).disabled = false; toastErr(e); }
+    };
+  };
+  if (repoInput) {
+    let t; repoInput.oninput = () => { clearTimeout(t); t = setTimeout(load, 600); };
+    if (!repoInput.value.trim()) { $("#crBody", el).innerHTML = `<div class="muted small">Enter the repo to see GPU options.</div>`; return; }
+  }
+  load();
+}
+
 async function viewQuantize(root) {
   await loadLibrary();
   const h = take() || {};
@@ -702,7 +848,7 @@ async function viewQuantize(root) {
             <div class="muted small mt-s">${esc(m.desc)}</div><div class="dim small mt-s">${esc(m.speed)}</div></div>`;
         }).join("")}</div>
         <div class="card col" style="gap:12px"><h3>Options</h3><div id="qzOpts" class="grid g2"></div>
-          <div class="row"><button class="btn" id="qzPreview">${icon("file")} Preview script</button><div class="grow"></div><button class="btn primary lg" id="qzRun">${icon("bolt")} Quantize</button></div>
+          <div class="row"><button class="btn" id="qzPreview">${icon("file")} Preview script</button><div class="grow"></div><button class="btn lg" id="qzCloud" style="display:none">${icon("cloud")} Run on RunPod</button><button class="btn primary lg" id="qzRun">${icon("bolt")} Quantize</button></div>
           <div id="qzNote" class="small"></div></div>
       </div>
       <div id="qzConsole">${consoleHTML("Quantization log")}</div>
@@ -716,7 +862,10 @@ async function viewQuantize(root) {
     $("#qzOpts", root).innerHTML = Object.entries(opts).map(([k, vals]) => `<label class="field">${esc(k.replace(/_/g, " "))}<select data-opt="${k}">${vals.map((v) => `<option>${v}</option>`).join("")}</select></label>`).join("") || '<div class="muted small">No options - one click.</div>';
     const ok = methods[method].platforms.includes(sys.kind);
     $("#qzRun", root).innerHTML = ok ? `${icon("bolt")} Quantize` : `${icon("file")} Save script`;
-    $("#qzNote", root).innerHTML = ok ? "" : `<span class="pill amber">Needs an NVIDIA GPU</span> <span class="muted">The script is saved so you can run it on a RunPod pod.</span>`;
+    $("#qzRun", root).classList.toggle("primary", ok);
+    $("#qzCloud", root).style.display = ok ? "none" : "";
+    $("#qzCloud", root).classList.toggle("primary", !ok);
+    $("#qzNote", root).innerHTML = ok ? "" : `<span class="pill amber">Needs an NVIDIA GPU</span> <span class="muted">Run it on a RunPod GPU pod - the quantized model downloads back here - or save the script.</span>`;
   };
   $$("[data-m]", root).forEach((c) => (c.onclick = () => { method = c.dataset.m; renderOpts(); }));
   renderOpts();
@@ -726,6 +875,21 @@ async function viewQuantize(root) {
     const options = {};
     $$("[data-opt]", root).forEach((s) => (options[s.dataset.opt] = s.value));
     return { method, source: src.path, out_dir: $("#qzOut", root).value.trim() || undefined, options, ...extra };
+  };
+  $("#qzCloud", root).onclick = () => {
+    const src = readModelSource(root, "qz");
+    const item = src?.path && S.library.find((m) => m.path === src.path);
+    const options = {};
+    $$("[data-opt]", root).forEach((s) => (options[s.dataset.opt] = s.value));
+    openCloudRun({ kind: "quantize", method, repo: item?.repo || "", options, title: `Quantize to ${methods[method].label} on RunPod`,
+      onJob: (job) => attachConsole($("#qzConsole", root), job.id, { title: job.title, onDone: (s) => {
+        toast(`RunPod quantization ${s}`, s === "succeeded" ? "ok" : "err");
+        if (s !== "succeeded") return;
+        loadLibrary();
+        const out = job.meta.output;
+        $("#qzNote", root).innerHTML = `<div class="row"><span class="pill green">downloaded</span><span class="muted grow ellipsis mono small">${esc(out)}</span>${src?.path ? `<button class="btn sm" id="qzQc">${icon("gauge")} Check quality vs original</button>` : ""}</div>`;
+        if (src?.path) $("#qzQc", root).onclick = () => openQualityCheck({ baseline: src.path, candidate: out });
+      } }) });
   };
   $("#qzPreview", root).onclick = async () => {
     const b = body({}); if (!b) return;
@@ -737,7 +901,13 @@ async function viewQuantize(root) {
     const b = body(ok ? { run: true } : { write: true }); if (!b) return;
     try {
       const r = await api("/api/quantize", { method: "POST", body: b });
-      if (r.job) attachConsole($("#qzConsole", root), r.job.id, { title: r.job.title, onDone: (s) => { toast(`Quantization ${s}`, s === "succeeded" ? "ok" : "err"); if (s === "succeeded") loadLibrary(); } });
+      if (r.job) attachConsole($("#qzConsole", root), r.job.id, { title: r.job.title, onDone: (s) => {
+        toast(`Quantization ${s}`, s === "succeeded" ? "ok" : "err");
+        if (s !== "succeeded") return;
+        loadLibrary();
+        $("#qzNote", root).innerHTML = `<div class="row"><span class="pill green">done</span><span class="muted grow ellipsis mono small">${esc(r.plan.output)}</span><button class="btn sm" id="qzQc">${icon("gauge")} Check quality vs original</button></div>`;
+        $("#qzQc", root).onclick = () => openQualityCheck({ baseline: b.source, candidate: r.plan.output });
+      } });
       else toast(`Saved ${r.written.length} file(s) to ${r.plan.out_dir}`, "ok", 6000);
     } catch (e) { toastErr(e); }
   };
@@ -762,6 +932,7 @@ async function viewDeploy(root) {
   const h = take() || {};
   const [sys, gpus, settings] = await Promise.all([api("/api/system"), api("/api/gpus"), api("/api/settings")]);
   root.innerHTML = `
+    <div id="costBar"></div>
     <div class="grid g2" style="align-items:start">
       <div class="card glow col" style="gap:14px">
         <div class="row"><div class="action-card"><div class="ic green">${icon("cpu")}</div></div><div><h3>Run locally</h3><div class="desc" style="margin:0">OpenAI-compatible server on this ${esc(sys.accelerator?.name || "machine")}.</div></div></div>
@@ -775,7 +946,8 @@ async function viewDeploy(root) {
       </div>
       <div class="card col" style="gap:14px">
         <div class="row"><div class="action-card"><div class="ic">${icon("cloud")}</div></div><div><h3>Deploy on RunPod</h3><div class="desc" style="margin:0">vLLM pod with a private API key. ${settings.runpod_api_key.set ? '<span class="pill green">key set</span>' : '<span class="pill amber">add RunPod key in Settings</span>'}</div></div></div>
-        <label class="field">Hugging Face model<input id="rpModel" value="${esc(h.runpodRepo || "")}" placeholder="Qwen/Qwen2.5-7B-Instruct"></label>
+        <label class="field">Hugging Face model<div class="input-group"><input id="rpModel" value="${esc(h.runpodRepo || "")}" placeholder="Qwen/Qwen2.5-7B-Instruct"><button class="btn" id="rpFind" title="Find a pre-quantized AWQ/GPTQ (INT4) version of this model">${icon("search")} INT4 version</button></div></label>
+        <div id="rpAlt"></div>
         <div class="grid g3">
           <label class="field">GPU<select id="rpGpu">${gpus.map((g) => `<option value="${esc(g.id)}" data-price="${g.price_hr}" ${g.id === h.gpu ? "selected" : ""}>${esc(g.name)} · ${g.vram_gb}GB · $${g.price_hr}/h</option>`).join("")}</select></label>
           <label class="field">GPUs<select id="rpCount">${[1, 2, 4, 8].map((n) => `<option ${n === (h.count || 1) ? "selected" : ""}>${n}</option>`).join("")}</select></label>
@@ -783,6 +955,9 @@ async function viewDeploy(root) {
           <label class="field">Quantization<select id="rpQuant"><option value="">None (as published)</option><option value="fp8" ${h.precision === "fp8" ? "selected" : ""}>FP8 (on the fly)</option><option value="awq">AWQ (pre-quantized repo)</option><option value="gptq">GPTQ (pre-quantized repo)</option></select></label>
           <label class="field">Cloud<select id="rpCloud"><option value="SECURE">Secure</option><option value="COMMUNITY">Community</option></select></label>
           <label class="field">Volume (GB)<input id="rpVol" type="number" value="100"></label>
+          <label class="field">Replicas (horizontal scale)<input id="rpReps" type="number" min="1" max="32" value="${h.replicas || 1}"></label>
+          <label class="field">Auto-stop when idle<select id="rpIdle">${[[0, "Never"], [15, "after 15 min"], [30, "after 30 min"], [60, "after 1 hour"], [120, "after 2 hours"], [240, "after 4 hours"]].map(([v, l]) => `<option value="${v}" ${v === (settings.idle_stop_minutes ?? 30) ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <div class="field small dim" style="align-self:end">Replicas are identical pods behind a round-robin load balancer. Idle = no requests, including ones sent straight to the pod URL.</div>
         </div>
         <div class="row between"><div class="muted">Estimated <b id="rpCost" style="color:var(--text)"></b></div><button class="btn warm lg" id="rpGo">${icon("cloud")} Deploy pod</button></div>
       </div>
@@ -791,8 +966,22 @@ async function viewDeploy(root) {
     <div id="epList" class="grid auto mt-s"></div>
     <div id="dConsole" class="mt" style="display:none">${consoleHTML("Server log")}</div>`;
   wireModelSource(root, "dl", h);
-  const cost = () => { const o = $("#rpGpu", root).selectedOptions[0]; $("#rpCost", root).textContent = `${money(o.dataset.price * $("#rpCount", root).value)}/hr`; };
-  $("#rpGpu", root).onchange = cost; $("#rpCount", root).onchange = cost; cost();
+  const cost = () => { const o = $("#rpGpu", root).selectedOptions[0]; const r = Math.max(1, +$("#rpReps", root).value || 1); $("#rpCost", root).textContent = `${money(o.dataset.price * $("#rpCount", root).value * r)}/hr${r > 1 ? ` (${r} pods)` : ""}`; };
+  $("#rpGpu", root).onchange = cost; $("#rpCount", root).onchange = cost; $("#rpReps", root).oninput = cost; cost();
+  const findInt4 = async (auto) => {
+    const repo = $("#rpModel", root).value.trim(); if (!repo) return toast("Enter a Hugging Face model id first");
+    const box = $("#rpAlt", root);
+    box.innerHTML = `<div class="small muted row"><span class="spinner"></span> Looking for AWQ / GPTQ versions of ${esc(repo)}…</div>`;
+    let found; try { found = await api(`/api/hf/quantized?repo=${encodeURIComponent(repo)}`); } catch (e) { box.innerHTML = ""; return toastErr(e); }
+    if (!found.length) { box.innerHTML = `<div class="small"><span class="pill amber">none found</span> <span class="muted">No AWQ/GPTQ repo for ${esc(repo)}. Use FP8 (on Ada/Hopper GPUs) or quantize it yourself on the Quantize page.</span></div>`; return; }
+    const pick = (m) => { $("#rpModel", root).value = m.id; $("#rpQuant", root).value = m.method; $$("[data-alt]", box).forEach((c) => c.classList.toggle("on", c.dataset.alt === m.id)); };
+    box.innerHTML = `<div class="small muted">${auto ? "The plan uses INT4, which vLLM serves from a pre-quantized repo. " : ""}Pick one (official repos first):</div>
+      <div class="chips mt-s">${found.map((m) => `<button class="chip" data-alt="${esc(m.id)}" title="${fmtNum(m.downloads)} downloads">${esc(m.id)} <span class="dim">${m.method.toUpperCase()}</span></button>`).join("")}</div>`;
+    $$("[data-alt]", box).forEach((c) => (c.onclick = () => pick(found.find((m) => m.id === c.dataset.alt))));
+    if (auto || !/awq|gptq/i.test(repo)) pick(found[0]);
+  };
+  $("#rpFind", root).onclick = () => findInt4(false);
+  if (h.precision === "int4" && h.runpodRepo && !/awq|gptq/i.test(h.runpodRepo)) findInt4(true);
   $("#dlGo", root).onclick = async () => {
     const src = readModelSource(root, "dl"); if (!src?.path) return toast("Choose a model");
     try {
@@ -806,11 +995,12 @@ async function viewDeploy(root) {
   $("#rpGo", root).onclick = async () => {
     const model = $("#rpModel", root).value.trim(); if (!model) return toast("Enter a Hugging Face model id");
     const o = $("#rpGpu", root).selectedOptions[0], n = +$("#rpCount", root).value;
-    const ok = await confirmModal("Launch a paid RunPod pod?", `This creates <b>${n}× ${esc(o.textContent.split(" · ")[0])}</b> serving <b>${esc(model)}</b>, billed to your RunPod account at about <b>${money(o.dataset.price * n)}/hour</b> until you stop it here or on runpod.io.`, "Launch pod", true);
+    const reps = Math.min(32, Math.max(1, Math.round(+$("#rpReps", root).value || 1)));
+    const ok = await confirmModal(reps > 1 ? `Launch ${reps} paid RunPod pods?` : "Launch a paid RunPod pod?", `This creates <b>${reps > 1 ? `${reps} pods, each with ` : ""}${n}× ${esc(o.textContent.split(" · ")[0])}</b> serving <b>${esc(model)}</b>, billed to your RunPod account at about <b>${money(o.dataset.price * n * reps)}/hour</b> in total until you stop ${reps > 1 ? "them" : "it"} here or on runpod.io.`, reps > 1 ? `Launch ${reps} pods` : "Launch pod", true);
     if (!ok) return;
     try {
-      const ep = await api("/api/deploy/runpod", { method: "POST", body: { model, gpu_id: o.value, gpu_count: n, max_model_len: +$("#rpCtx", root).value, quantization: $("#rpQuant", root).value, cloud_type: $("#rpCloud", root).value, volume_gb: +$("#rpVol", root).value, price_hr: o.dataset.price * n } });
-      toast(`Pod ${ep.pod_id} created - booting`, "ok", 7000); renderEps();
+      const ep = await api("/api/deploy/runpod", { method: "POST", body: { model, gpu_id: o.value, gpu_count: n, max_model_len: +$("#rpCtx", root).value, quantization: $("#rpQuant", root).value, cloud_type: $("#rpCloud", root).value, volume_gb: +$("#rpVol", root).value, price_hr: o.dataset.price * n * reps, replicas: reps, idle_stop_min: +$("#rpIdle", root).value, expected: h.expected || null } });
+      toast(reps > 1 ? `${reps} pods created - booting behind a load balancer` : `Pod ${ep.pod_id} created - booting`, "ok", 7000); renderEps();
     } catch (e) { toastErr(e); }
   };
   $("#epAdd", root).onclick = () => {
@@ -828,24 +1018,169 @@ async function viewDeploy(root) {
     const box = $("#epList", root); if (!box) return;
     box.innerHTML = eps.map((e) => `<div class="card">
       <div class="row between"><b class="ellipsis">${esc(e.name)}</b>${statusPill(e.status)}</div>
-      <div class="chips mt-s"><span class="pill ${e.kind === "runpod" ? "pink" : e.kind === "local" ? "green" : ""}">${esc(e.kind)}</span><span class="pill">${esc(e.backend)}</span>${e.price_hr ? `<span class="pill amber">${money(e.price_hr)}/h</span>` : ""}</div>
+      <div class="chips mt-s"><span class="pill ${e.kind === "runpod" || e.kind === "group" ? "pink" : e.kind === "local" ? "green" : ""}">${e.kind === "group" ? `${(e.replicas || []).length} replicas` : esc(e.kind)}</span><span class="pill">${esc(e.backend)}</span>${e.price_hr ? `<span class="pill amber">${money(e.price_hr)}/h</span>` : ""}</div>
       <div class="mono small muted mt-s ellipsis">${esc(e.base_url)}</div><div class="small dim ellipsis">${esc(e.model)}</div>
       ${e.detail ? `<div class="small dim mt-s">${esc(e.detail)}</div>` : ""}
+      ${e.kind === "group" ? `<div class="chips mt-s">${(e.replicas || []).map((m) => `<span class="pill ${m.status === "ready" ? "green" : m.status === "failed" ? "red" : "amber"}" title="${esc(m.base_url)}">${esc(m.name)}</span>`).join("")}</div>` : ""}
+      ${paid(e) ? deployControls(e) : ""}
       <div class="row mt"><button class="btn sm primary" data-chat="${e.id}" ${e.status !== "ready" ? "disabled" : ""}>${icon("chat")} Chat</button>
+        <button class="btn sm" data-bench="${e.id}" ${e.status !== "ready" ? "disabled" : ""} title="Measure real speed under load">${icon("gauge")} Speed test</button>
         ${e.job_id ? `<button class="btn sm" data-log="${e.job_id}">${icon("file")} Logs</button>` : ""}
         <button class="btn sm" data-cp="${esc(e.base_url)}">${icon("copy")}</button><div class="grow"></div>
-        <button class="btn sm danger" data-stop="${e.id}" data-kind="${e.kind}">${icon("stop")} ${e.kind === "runpod" ? "Terminate" : e.kind === "local" ? "Stop" : "Remove"}</button></div>
+        <button class="btn sm danger" data-stop="${e.id}" data-kind="${e.kind}">${icon("stop")} ${e.kind === "runpod" || e.kind === "group" ? "Terminate" : e.kind === "local" ? "Stop" : "Remove"}</button></div>
     </div>`).join("") || `<div style="grid-column:1/-1" class="card">${empty("rocket", "Nothing deployed yet", "Launch a model locally or on RunPod; it shows up here with a one-click chat.")}</div>`;
     $$("[data-chat]", box).forEach((b) => (b.onclick = () => go("playground", { endpoint: b.dataset.chat })));
+    const byId = Object.fromEntries(eps.map((e) => [e.id, e]));
+    $$("[data-bench]", box).forEach((b) => (b.onclick = () => openSpeedTest(byId[b.dataset.bench])));
+    $$("[data-scale]", box).forEach((b) => (b.onclick = async () => {
+      const e = byId[b.dataset.scale], to = +b.dataset.to, now = replicaCount(e);
+      const pod = podPrice(e);
+      if (to > now && !(await confirmModal(`Add ${to - now} pod${to - now > 1 ? "s" : ""}?`, `Launches another identical pod for <b>${esc(e.name)}</b>${pod ? `, adding about <b>${money(pod * (to - now))}/hour</b>` : ""}. It joins the load balancer once it has booted (5-20 min).`, "Add pod", true))) return;
+      try { await api(`/api/endpoints/${e.id}/scale`, { method: "POST", body: { replicas: to } }); toast(`Scaling ${e.name} to ${to} replica${to > 1 ? "s" : ""}`, "ok"); renderEps(); } catch (err) { toastErr(err); }
+    }));
+    $$("[data-auto]", box).forEach((b) => (b.onclick = () => openAutoscale(byId[b.dataset.auto], renderEps)));
+    $$("[data-idle]", box).forEach((b) => (b.onclick = () => openIdle(byId[b.dataset.idle], renderEps)));
     $$("[data-cp]", box).forEach((b) => (b.onclick = () => copyText(b.dataset.cp)));
     $$("[data-log]", box).forEach((b) => (b.onclick = () => { $("#dConsole", root).style.display = ""; attachConsole($("#dConsole", root), b.dataset.log); }));
     $$("[data-stop]", box).forEach((b) => (b.onclick = async () => {
       if (b.dataset.kind === "runpod" && !(await confirmModal("Terminate pod?", "The pod and its volume are deleted on RunPod and billing stops.", "Terminate", true))) return;
+      if (b.dataset.kind === "group" && !(await confirmModal("Terminate all replicas?", "Every pod in this deployment and its volume are deleted on RunPod and billing stops.", "Terminate all", true))) return;
       try { await api(`/api/endpoints/${b.dataset.stop}`, { method: "DELETE" }); renderEps(); } catch (e) { toastErr(e); }
     }));
   };
-  await renderEps();
+  const renderCost = async () => {
+    let c; try { c = await api("/api/costs"); } catch { return; }
+    const bar = $("#costBar", root); if (!bar) return;
+    for (const ev of c.events || []) {
+      if (ev.t > (S.lastCostEvent || 0)) { S.lastCostEvent = ev.t; if (Date.now() / 1000 - ev.t < 120) toast(ev.text, /stopped|failed|budget/.test(ev.text) ? "err" : "info", 9000); }
+    }
+    if (!c.running_pods && !c.spent && !c.budget) { bar.innerHTML = ""; return; }
+    const pct = c.budget ? Math.min(100, (100 * c.spent) / c.budget) : 0;
+    const tone = pct >= 90 ? "var(--red)" : pct >= 70 ? "var(--amber)" : "var(--green)";
+    bar.innerHTML = `<div class="card mb"><div class="row between" style="flex-wrap:wrap;gap:10px">
+      <div class="row" style="gap:22px;flex-wrap:wrap">
+        <div class="stat"><div class="v" style="font-size:22px">${money(c.spent)}</div><div class="s">spent in ${esc(c.month)}${c.budget ? ` of ${money(c.budget)}` : ""}</div></div>
+        <div class="stat"><div class="v" style="font-size:22px">${money(c.burn_hr)}<small class="dim">/hr</small></div><div class="s">${c.running_pods} pod${c.running_pods === 1 ? "" : "s"} running now</div></div>
+        ${c.hours_left != null ? `<div class="stat"><div class="v" style="font-size:22px;color:${tone}">${c.hours_left >= 48 ? `${(c.hours_left / 24).toFixed(1)} d` : `${c.hours_left.toFixed(1)} h`}</div><div class="s">until the budget is used up</div></div>` : ""}
+      </div>
+      <div class="small muted" style="text-align:right">${c.budget ? (c.auto_stop ? `<span class="pill green">auto-stop at budget</span>` : `<span class="pill amber">budget warns only</span>`) : `<span class="pill amber">no monthly budget</span>`}
+        <a href="#/settings" class="mt-s" style="display:block">Budget & idle settings →</a></div></div>
+      ${c.budget ? `<div class="progress mt-s"><i style="width:${pct}%;background:${tone}"></i></div>` : ""}
+      ${(c.jobs || []).length ? `<div class="chips mt-s">${c.jobs.map((j) => `<button class="chip" data-cjob="${esc(j.job_id || "")}" data-ctitle="${esc(j.title)}">${icon("cloud")} ${esc(j.title)} · ${j.status === "ready" ? "running" : "booting"} ${Math.round((Date.now() / 1000 - j.created) / 60)} min${j.price_hr ? ` · ${money(j.price_hr)}/hr` : ""}</button>`).join("")}</div>` : ""}</div>`;
+    $$("[data-cjob]", bar).forEach((b) => (b.onclick = () => {
+      if (!b.dataset.cjob) return;
+      const { el } = openDrawer(`<div class="row between"><h2>RunPod job</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>${consoleHTML(b.dataset.ctitle)}`);
+      $(".console-body", el).style.height = "calc(100vh - 150px)";
+      attachConsole($(".console", el), b.dataset.cjob, { title: b.dataset.ctitle });
+    }));
+  };
+  await Promise.all([renderEps(), renderCost()]);
   every(3000, renderEps);
+  every(5000, renderCost);
+}
+
+const paid = (e) => e.kind === "group" || (e.kind === "runpod" && !e.group);
+const replicaCount = (e) => (e.kind === "group" ? (e.replicas || []).length : 1);
+const podPrice = (e) => e.launch?.pod_price_hr || (e.kind === "runpod" ? e.price_hr : (e.price_hr || 0) / Math.max(1, replicaCount(e)));
+
+function deployControls(e) {
+  const n = replicaCount(e), a = e.autoscale || {};
+  const members = e.kind === "group" ? e.replicas || [] : [e];
+  const withMetrics = members.filter((m) => m.metrics && m.metrics.running != null);
+  const running = withMetrics.reduce((x, m) => x + (m.metrics.running || 0), 0), waiting = withMetrics.reduce((x, m) => x + (m.metrics.waiting || 0), 0);
+  return `<div class="row mt-s" style="gap:8px;flex-wrap:wrap">
+      <span class="pill amber" title="Billed since the pod was created">spent ${money(e.spent || 0)}</span>
+      <button class="chip" data-idle="${e.id}" title="Change idle auto-stop">${icon("stop")} ${e.idle_stop_min ? `stops after ${e.idle_stop_min} min idle` : "never auto-stops"}</button>
+      ${withMetrics.length ? `<span class="pill ${waiting ? "red" : running ? "cyan" : ""}">${running} running · ${waiting} queued</span>` : ""}
+    </div>
+    <div class="row mt-s" style="gap:8px">
+      <span class="small dim">Replicas</span>
+      <button class="btn icon sm" data-scale="${e.id}" data-to="${n - 1}" ${n <= 1 || a.enabled ? "disabled" : ""} title="Remove a pod">−</button>
+      <b style="min-width:16px;text-align:center">${n}</b>
+      <button class="btn icon sm" data-scale="${e.id}" data-to="${n + 1}" ${n >= 32 || a.enabled ? "disabled" : ""} title="Add a pod">+</button>
+      <button class="chip ${a.enabled ? "on" : ""}" data-auto="${e.id}">${icon("layers")} ${a.enabled ? `autoscale ${a.min}-${a.max}` : "autoscale off"}</button>
+    </div>`;
+}
+
+function openIdle(e, after) {
+  const { el, close } = openModal(`<h2>Auto-stop ${esc(e.name)}</h2>
+    <div class="desc">Terminate ${e.kind === "group" ? "all replicas" : "the pod"} after this long without requests. Requests sent straight to the pod URL count too (read from vLLM's metrics).</div>
+    <label class="field mt">When idle for<select id="iMin">${[[0, "Never"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [120, "2 hours"], [240, "4 hours"], [480, "8 hours"]].map(([v, l]) => `<option value="${v}" ${v === (e.idle_stop_min || 0) ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <div class="row mt" style="justify-content:flex-end"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="iGo">Save</button></div>`);
+  $("#iGo", el).onclick = async () => {
+    try { await api(`/api/endpoints/${e.id}/idle`, { method: "POST", body: { minutes: +$("#iMin", el).value } }); close(); after(); } catch (err) { toastErr(err); }
+  };
+}
+
+function openAutoscale(e, after) {
+  const a = e.autoscale || {}, n = replicaCount(e);
+  const target = a.target || e.expected?.max_users_per_replica || 16;
+  const { el, close } = openModal(`<h2>${icon("layers")} Autoscale ${esc(e.name)}</h2>
+    <div class="desc">Modeler watches vLLM's queue on every replica. It adds a pod when requests start queuing or replicas run over 90% of the target load, and removes one after 15 minutes below 40%. It waits 10 minutes between changes because new pods take a while to boot. Your monthly budget still applies.</div>
+    <label class="check mt"><input type="checkbox" id="aOn" ${a.enabled ? "checked" : ""}> Autoscale this deployment</label>
+    <div class="grid g3 mt">
+      <label class="field">Min replicas<input id="aMin" type="number" min="1" max="32" value="${a.min || 1}"></label>
+      <label class="field">Max replicas<input id="aMax" type="number" min="1" max="32" value="${a.max || Math.max(4, n)}"></label>
+      <label class="field">Requests per replica<input id="aT" type="number" min="1" value="${target}"><span class="hint">${e.expected?.max_users_per_replica ? "from your capacity plan" : "concurrent requests one pod should carry"}</span></label>
+    </div>
+    <div class="small muted mt-s">Worst case: <b id="aCost"></b> with every replica running.</div>
+    <div class="row mt" style="justify-content:flex-end"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="aGo">Save</button></div>`);
+  const cost = () => ($("#aCost", el).textContent = `${money(podPrice(e) * +$("#aMax", el).value)}/hour`);
+  $("#aMax", el).oninput = cost; cost();
+  $("#aGo", el).onclick = async () => {
+    try {
+      await api(`/api/endpoints/${e.id}/autoscale`, { method: "POST", body: { enabled: $("#aOn", el).checked, min: +$("#aMin", el).value, max: +$("#aMax", el).value, target: +$("#aT", el).value } });
+      close(); toast($("#aOn", el).checked ? "Autoscaling on" : "Autoscaling off", "ok"); after();
+    } catch (err) { toastErr(err); }
+  };
+}
+
+function openSpeedTest(e) {
+  const users = e.expected?.users_per_replica ? e.expected.users_per_replica * replicaCount(e) : 4;
+  const { el } = openModal(`<div class="row between"><h2>${icon("gauge")} Speed test · ${esc(e.name)}</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
+    <div class="desc">Sends concurrent streaming requests and measures what each user sees. The result is compared with what the capacity planner predicted for this hardware, and you can use it to calibrate the planner.${paid(e) ? " The pod is already billed by the hour; the test adds no extra cost." : ""}</div>
+    <div class="grid g4 mt">
+      <label class="field">Concurrent users<input id="bU" type="number" min="1" max="256" value="${Math.min(256, users)}"></label>
+      <label class="field">Rounds<input id="bR" type="number" min="1" max="10" value="2"></label>
+      <label class="field">Prompt tokens<input id="bP" type="number" value="${e.expected?.prompt_tokens || 512}"></label>
+      <label class="field">Answer tokens<input id="bM" type="number" value="${Math.min(1024, e.expected?.output_tokens || 256)}"></label>
+    </div>
+    <div class="row mt" style="justify-content:flex-end"><button class="btn primary" id="bGo">${icon("bolt")} Run test</button></div>
+    <div id="bOut" class="mt"></div>`);
+  $("#bGo", el).onclick = async () => {
+    const out = $("#bOut", el);
+    let run;
+    try { run = await api(`/api/endpoints/${e.id}/bench`, { method: "POST", body: { users: +$("#bU", el).value, rounds: +$("#bR", el).value, prompt_tokens: +$("#bP", el).value, max_tokens: +$("#bM", el).value } }); }
+    catch (err) { return toastErr(err); }
+    $("#bGo", el).disabled = true;
+    while (run.status === "running") {
+      out.innerHTML = `<div class="row small muted"><span class="spinner"></span> ${run.done}/${run.total} requests…</div><div class="progress mt-s"><i style="width:${(100 * run.done) / Math.max(1, run.total)}%"></i></div>`;
+      await new Promise((r) => setTimeout(r, 1000));
+      try { run = await api(`/api/bench/${run.id}`); } catch (err) { break; }
+      if (!document.body.contains(el)) return;
+    }
+    $("#bGo", el).disabled = false;
+    if (run.status !== "done") { out.innerHTML = `<div class="pill red">${esc(run.error || "failed")}</div>`; return; }
+    const r = run.result, p = run.prediction && !run.prediction.error ? run.prediction : null;
+    const diff = p ? (100 * (r.per_user_tps - p.per_user_tps)) / p.per_user_tps : null;
+    const row = (label, m, pr, fmt) => `<tr><td>${label}</td><td><b>${fmt(m)}</b></td><td>${pr == null ? "—" : fmt(pr)}</td></tr>`;
+    out.innerHTML = `<div class="table-wrap"><table><thead><tr><th></th><th>Measured</th><th>Planner predicted${p ? ` (${esc(p.hardware)}, ${esc(p.precision)})` : ""}</th></tr></thead><tbody>
+      ${row("Speed per user", r.per_user_tps, p?.per_user_tps, (v) => `${v.toFixed(1)} tok/s`)}
+      ${row("Slowest 10% of users", r.per_user_tps_p10, null, (v) => `${v.toFixed(1)} tok/s`)}
+      ${row("First token (median)", r.ttft_p50_s, p?.ttft_s, (v) => `${(v * 1000).toFixed(0)} ms`)}
+      ${row("First token (90th pct)", r.ttft_p90_s, null, (v) => `${(v * 1000).toFixed(0)} ms`)}
+      ${row("Total throughput", r.aggregate_tps, null, (v) => `${v.toFixed(0)} tok/s`)}
+      </tbody></table></div>
+      <div class="small muted mt-s">${r.requests} requests${r.errors ? `, <span style="color:var(--red)">${r.errors} failed</span> (${esc(r.error_samples[0] || "")})` : ""} in ${r.wall_s.toFixed(1)} s.</div>
+      ${p ? `<div class="row mt" style="gap:12px"><span class="pill ${Math.abs(diff) < 15 ? "green" : "amber"}">${diff >= 0 ? "+" : ""}${diff.toFixed(0)}% vs prediction</span>
+        <span class="small muted grow">${p.factor !== 1 ? `Current calibration for ${esc(p.key)}: ×${p.factor.toFixed(2)} (planner now says ${p.calibrated_tps.toFixed(1)} tok/s). ` : ""}Calibrating makes future plans for <b>${esc(p.key === "local" ? "this computer" : p.hardware)}</b> use your measured speed.</span>
+        <button class="btn primary sm" id="bCal">${icon("check")} Calibrate planner</button></div>`
+      : `<div class="small dim mt-s">${run.prediction?.error ? `No prediction: ${esc(run.prediction.error)}` : "No planner prediction for this endpoint (custom endpoints don't say what hardware they run on)."}</div>`}`;
+    $("#bCal", el)?.addEventListener("click", async () => {
+      try { const c = await api("/api/calibration", { method: "POST", body: { run_id: run.id } }); toast(`Planner calibrated: ×${c.factor.toFixed(2)} for ${p.key} (median of ${c.samples.length} test${c.samples.length > 1 ? "s" : ""})`, "ok", 7000); }
+      catch (err) { toastErr(err); }
+    });
+  };
 }
 
 // ======================================================================= PLAYGROUND
@@ -858,45 +1193,66 @@ async function viewPlayground(root) {
     $("#toDep", root).onclick = () => go("deploy");
     return;
   }
+  const epOptions = (sel) => eps.map((e) => `<option value="${e.id}" ${e.id === sel ? "selected" : ""} ${e.status !== "ready" ? "disabled" : ""}>${esc(e.name)} ${e.status !== "ready" ? `(${e.status})` : ""}</option>`).join("");
+  const firstA = h.endpoint || ready[0]?.id;
+  const firstB = ready.find((e) => e.id !== firstA)?.id || firstA;
+  const stats = (k) => `<div class="card" style="padding:14px"><div class="dim small">LAST RESPONSE <span class="abOnly">· ${k}</span></div>
+    <div class="grid g2 mt-s"><div class="stat"><div class="v" id="mTps${k}" style="font-size:22px">—</div><div class="s">tokens/sec</div></div>
+    <div class="stat"><div class="v" id="mTtft${k}" style="font-size:22px">—</div><div class="s">first token</div></div></div></div>`;
+  const pane = (k) => `<div class="card col ab-pane" data-pane="${k}" style="padding:0;gap:0;overflow:hidden;min-width:0">
+      <div class="ab-head row between"><b class="ellipsis" id="pName${k}"></b><span class="small dim" id="pWin${k}"></span></div>
+      <div class="chat-log" id="pLog${k}"><div class="empty pEmpty"><div class="big">${icon("sparkles")}</div><h3 style="margin:0;color:var(--text)">Say hello</h3><div class="mt-s">Streaming responses with live speed metrics.</div></div></div></div>`;
   root.innerHTML = `
     <div class="chat">
       <div class="card col" style="gap:14px;overflow:auto">
-        <label class="field">Endpoint<select id="pEp">${eps.map((e) => `<option value="${e.id}" ${e.id === h.endpoint ? "selected" : ""} ${e.status !== "ready" ? "disabled" : ""}>${esc(e.name)} ${e.status !== "ready" ? `(${e.status})` : ""}</option>`).join("")}</select></label>
+        <label class="check"><input type="checkbox" id="pAB" ${h.compare ? "checked" : ""}> Compare two endpoints (A/B)</label>
+        <label class="field"><span><span class="abOnly">A · </span>Endpoint</span><select id="pEpA">${epOptions(firstA)}</select></label>
+        <label class="field abOnly">B · Endpoint<select id="pEpB">${epOptions(firstB)}</select><span class="hint">e.g. the original vs its quantized version</span></label>
         <label class="field">System prompt<textarea id="pSys" rows="4">You are a helpful assistant.</textarea></label>
         <label class="field">Temperature <span class="hint" id="pTv">0.7</span><input type="range" id="pT" min="0" max="2" step="0.05" value="0.7"></label>
         <label class="field">Max tokens<input type="number" id="pMax" value="1024"></label>
-        <div class="card" style="padding:14px"><div class="dim small">LAST RESPONSE</div>
-          <div class="grid g2 mt-s"><div><div class="stat"><div class="v" id="mTps" style="font-size:22px">—</div><div class="s">tokens/sec</div></div></div>
-          <div><div class="stat"><div class="v" id="mTtft" style="font-size:22px">—</div><div class="s">first token</div></div></div></div></div>
+        ${stats("A")}<div class="abOnly">${stats("B")}</div>
+        <div class="abOnly small muted" id="pScore"></div>
         <button class="btn" id="pClear">${icon("trash")} Clear chat</button>
       </div>
-      <div class="card col" style="padding:0;gap:0;overflow:hidden">
-        <div class="chat-log" id="pLog"><div class="empty" id="pEmpty"><div class="big">${icon("sparkles")}</div><h3 style="margin:0;color:var(--text)">Say hello</h3><div class="mt-s">Streaming responses with live speed metrics.</div></div></div>
-        <div class="chat-input"><textarea id="pIn" rows="1" placeholder="Message…  (Enter to send, Shift+Enter for newline)"></textarea><button class="btn primary lg" id="pSend">${icon("send")}</button></div>
+      <div class="col" style="gap:0;min-width:0">
+        <div class="ab-panes" id="pPanes">${pane("A")}${pane("B")}</div>
+        <div class="card chat-input ab-input"><textarea id="pIn" rows="1" placeholder="Message…  (Enter to send, Shift+Enter for newline)"></textarea><button class="btn primary lg" id="pSend">${icon("send")}</button></div>
       </div>
     </div>`;
-  if (!h.endpoint && ready.length) $("#pEp", root).value = ready[0].id;
   $("#pT", root).oninput = (e) => ($("#pTv", root).textContent = e.target.value);
-  let history = [], busy = false, ctrl = null;
-  const log = $("#pLog", root);
-  const bubble = (role, text = "") => {
-    $("#pEmpty", root)?.remove();
+  const hist = { A: [], B: [] }, wins = { A: 0, B: 0 };
+  let busy = false, ctrls = [];
+  const ab = () => $("#pAB", root).checked;
+  const epName = (k) => $(`#pEp${k}`, root).selectedOptions[0]?.textContent.trim() || "";
+  const layout = () => {
+    const on = ab();
+    $$(".abOnly", root).forEach((x) => (x.style.display = on ? "" : "none"));
+    $("#pPanes", root).classList.toggle("two", on);
+    $('[data-pane="B"]', root).style.display = on ? "" : "none";
+    $$(".ab-head", root).forEach((x) => (x.style.display = on ? "" : "none"));
+    ["A", "B"].forEach((k) => ($(`#pName${k}`, root).textContent = `${k} · ${epName(k)}`));
+  };
+  $("#pAB", root).onchange = layout; $("#pEpA", root).onchange = layout; $("#pEpB", root).onchange = layout;
+  layout();
+  const bubble = (k, role, text = "") => {
+    const log = $(`#pLog${k}`, root);
+    const placeholder = $(".pEmpty", log);
+    if (placeholder) placeholder.outerHTML = "";
     const d = document.createElement("div"); d.className = `msg ${role}`; d.textContent = text; log.appendChild(d); log.scrollTop = log.scrollHeight; return d;
   };
-  $("#pClear", root).onclick = () => { history = []; log.innerHTML = ""; };
-  const send = async () => {
-    if (busy) { ctrl?.abort(); return; }
-    const text = $("#pIn", root).value.trim(); if (!text) return;
-    $("#pIn", root).value = "";
-    history.push({ role: "user", content: text }); bubble("user", text);
-    const out = bubble("assistant"); out.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
-    busy = true; $("#pSend", root).innerHTML = icon("stop");
+  const clearVotes = () => $$("[data-vote]", root).forEach((x) => (x.parentElement.outerHTML = ""));
+  $("#pClear", root).onclick = () => {
+    hist.A = []; hist.B = []; wins.A = wins.B = 0;
+    ["A", "B"].forEach((k) => { $(`#pLog${k}`, root).innerHTML = ""; $(`#pWin${k}`, root).textContent = ""; });
+    $("#pScore", root).textContent = "";
+  };
+
+  const stream = async (k, endpointId, messages, out, signal) => {
     const t0 = performance.now(); let first = null, n = 0, acc = "";
-    ctrl = new AbortController();
     try {
-      const sys = $("#pSys", root).value.trim();
-      const res = await fetch("/api/chat", { method: "POST", signal: ctrl.signal, headers: { "content-type": "application/json", "x-modeler-token": TOKEN },
-        body: JSON.stringify({ endpoint_id: $("#pEp", root).value, messages: [...(sys ? [{ role: "system", content: sys }] : []), ...history], temperature: +$("#pT", root).value, max_tokens: +$("#pMax", root).value }) });
+      const res = await fetch("/api/chat", { method: "POST", signal, headers: { "content-type": "application/json", "x-modeler-token": TOKEN },
+        body: JSON.stringify({ endpoint_id: endpointId, messages, temperature: +$("#pT", root).value, max_tokens: +$("#pMax", root).value }) });
       if (!res.ok) throw new Error((await res.json()).detail || `HTTP ${res.status}`);
       const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
       while (true) {
@@ -909,16 +1265,49 @@ async function viewPlayground(root) {
           let j; try { j = JSON.parse(data); } catch { continue; }
           if (j.error) throw new Error(j.error);
           const delta = j.choices?.[0]?.delta?.content ?? j.choices?.[0]?.text ?? "";
-          if (delta) { if (first == null) first = performance.now(); n++; acc += delta; out.textContent = acc; log.scrollTop = log.scrollHeight; }
+          if (delta) { if (first == null) first = performance.now(); n++; acc += delta; out.textContent = acc; out.parentElement.scrollTop = out.parentElement.scrollHeight; }
         }
       }
-    } catch (e) { if (e.name !== "AbortError") { out.innerHTML = `<span style="color:var(--red)">${esc(e.message)}</span>`; } }
+    } catch (e) { if (e.name !== "AbortError") out.innerHTML = `<span style="color:var(--red)">${esc(e.message)}</span>`; }
     const dt = first ? (performance.now() - first) / 1000 : 0;
+    const r = { acc, n, tps: dt > 0 ? n / dt : 0, ttft: first ? (first - t0) / 1000 : null };
     if (acc) {
-      history.push({ role: "assistant", content: acc });
-      const tps = dt > 0 ? n / dt : 0;
-      const s = document.createElement("span"); s.className = "stats"; s.textContent = `${n} chunks · ${tps.toFixed(1)} tok/s · first token ${((first - t0) / 1000).toFixed(2)}s`; out.appendChild(s);
-      $("#mTps", root).textContent = tps.toFixed(1); $("#mTtft", root).textContent = `${((first - t0) / 1000).toFixed(2)}s`;
+      hist[k].push({ role: "assistant", content: acc });
+      const st = document.createElement("span"); st.className = "stats"; st.textContent = `${n} chunks · ${r.tps.toFixed(1)} tok/s · first token ${r.ttft.toFixed(2)}s`; out.appendChild(st);
+      $(`#mTps${k}`, root).textContent = r.tps.toFixed(1); $(`#mTtft${k}`, root).textContent = `${r.ttft.toFixed(2)}s`;
+    } else hist[k].pop();  // drop the unanswered user turn so the histories stay aligned
+    return r;
+  };
+
+  const send = async () => {
+    if (busy) { ctrls.forEach((c) => c.abort()); return; }
+    const text = $("#pIn", root).value.trim(); if (!text) return;
+    const sides = ab() ? ["A", "B"] : ["A"];
+    $("#pIn", root).value = "";
+    clearVotes();
+    busy = true; $("#pSend", root).innerHTML = icon("stop");
+    const sys = $("#pSys", root).value.trim();
+    ctrls = sides.map(() => new AbortController());
+    const results = await Promise.all(sides.map((k, i) => {
+      hist[k].push({ role: "user", content: text }); bubble(k, "user", text);
+      const out = bubble(k, "assistant"); out.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+      return stream(k, $(`#pEp${k}`, root).value, [...(sys ? [{ role: "system", content: sys }] : []), ...hist[k]], out, ctrls[i].signal);
+    }));
+    if (sides.length === 2 && results.every((r) => r.acc)) {
+      sides.forEach((k) => {
+        const row = document.createElement("div"); row.className = "row"; row.style.cssText = "align-self:flex-start;gap:6px";
+        row.innerHTML = `<button class="chip" data-vote="${k}">${icon("heart")} ${k} is better</button>`;
+        $(`#pLog${k}`, root).appendChild(row);
+      });
+      $$("[data-vote]", root).forEach((b) => (b.onclick = () => {
+        wins[b.dataset.vote]++;
+        clearVotes();
+        ["A", "B"].forEach((k) => ($(`#pWin${k}`, root).textContent = `${wins[k]} vote${wins[k] === 1 ? "" : "s"}`));
+        $("#pScore", root).innerHTML = `Your votes: <b>A ${wins.A}</b> · <b>B ${wins.B}</b>`;
+      }));
+      const [a, b] = results;
+      const pct = a.tps ? (100 * (b.tps - a.tps)) / a.tps : 0;
+      $("#pScore", root).innerHTML = `Your votes: <b>A ${wins.A}</b> · <b>B ${wins.B}</b><br>Last answer: B was <b>${Math.abs(pct).toFixed(0)}%</b> ${pct >= 0 ? "faster" : "slower"} than A.`;
     }
     busy = false; $("#pSend", root).innerHTML = icon("send");
   };
@@ -928,7 +1317,7 @@ async function viewPlayground(root) {
 
 // ======================================================================= SETTINGS
 async function viewSettings(root) {
-  const [s, sys] = await Promise.all([api("/api/settings"), api("/api/system")]);
+  const [s, sys, cal] = await Promise.all([api("/api/settings"), api("/api/system"), api("/api/calibration").catch(() => ({}))]);
   S.settings = s;
   const secret = (k, label, help, link) => `<label class="field">${label} ${s[k].set ? `<span class="pill green">set ${esc(s[k].hint)}</span>` : '<span class="pill">not set</span>'}
     <div class="input-group"><input type="password" data-secret="${k}" placeholder="${s[k].set ? "•••••••• (leave blank to keep)" : "paste key"}" autocomplete="off">
@@ -936,16 +1325,17 @@ async function viewSettings(root) {
   root.innerHTML = `
     <div class="grid g2" style="align-items:start">
       <div class="col" style="gap:18px">
-        <div class="card col" style="gap:14px"><h3>${icon("lock")} API keys</h3><div class="desc" style="margin:0">Stored only on this machine in ~/.modeler/settings.json (permissions 600).</div>
+        <div class="card col" style="gap:14px"><h3>${icon("lock")} API keys</h3><div class="desc" style="margin:0">Stored only on this machine, in the <b>${esc(s.secret_store)}</b>${s.secret_store === "settings file" ? " (~/.modeler/settings.json, permissions 600) - no system keychain was found" : ""}.</div>
           ${secret("hf_token", "Hugging Face token", "Needed for gated/private models.", "https://huggingface.co/settings/tokens")}
           ${secret("gemini_api_key", "Gemini API key", "Powers quick analysis & capacity plans.", "https://aistudio.google.com/apikey")}
           ${secret("runpod_api_key", "RunPod API key", "Live GPU prices and one-click pods.", "https://www.runpod.io/console/user/settings")}
           <label class="field">Gemini model<input data-k="gemini_model" value="${esc(s.gemini_model)}"></label>
         </div>
         <div class="card col" style="gap:14px"><h3>${icon("code")} Coding agents</h3>
-          <label class="field">Default agent<select data-k="default_agent"><option value="claude" ${s.default_agent === "claude" ? "selected" : ""}>Claude Code</option><option value="codex" ${s.default_agent === "codex" ? "selected" : ""}>OpenAI Codex CLI</option></select></label>
-          <label class="field">Claude Code permission mode<select data-k="claude_permission_mode">${["acceptEdits", "default", "plan", "bypassPermissions"].map((m) => `<option ${m === s.claude_permission_mode ? "selected" : ""}>${m}</option>`).join("")}</select>
-            <span class="hint">acceptEdits: may edit files in the chosen folder, but not run shell commands.</span></label>
+          <label class="field">Default agent<select data-k="default_agent">${[["claude", "Claude Code"], ["codex", "OpenAI Codex CLI"], ["gemini", "Gemini CLI"]].map(([v, l]) => `<option value="${v}" ${s.default_agent === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="field">Agent permissions <span class="hint">Claude Code and Gemini CLI</span><select data-k="claude_permission_mode">${PERM_MODES.map(([m, l]) => `<option value="${m}" ${m === s.claude_permission_mode ? "selected" : ""}>${l}</option>`).join("")}</select>
+            <span class="hint">"Edit files, no shell" may change files in the chosen folder but not run commands.</span></label>
+          <label class="field">Gemini CLI model <span class="hint">empty = the CLI's default (auto)</span><input data-k="gemini_cli_model" value="${esc(s.gemini_cli_model || "")}" placeholder="e.g. gemini-2.5-pro"></label>
         </div>
       </div>
       <div class="col" style="gap:18px">
@@ -953,14 +1343,28 @@ async function viewSettings(root) {
           <label class="field">Default download folder<div class="input-group"><input data-k="download_dir" id="sDir" value="${esc(s.download_dir)}"><button class="btn" id="sDirPick">${icon("folder")}</button></div></label>
           <div class="grid g2"><label class="field">Parallel downloads<input type="number" min="1" max="8" data-k="max_concurrent_downloads" value="${s.max_concurrent_downloads}"></label>
           <label class="field">Hugging Face endpoint<input data-k="hf_endpoint" value="${esc(s.hf_endpoint)}"></label></div>
+          <div class="grid g2"><label class="field">Connections per large file<input type="number" min="1" max="16" data-k="parallel_connections" value="${s.parallel_connections}"><span class="hint">files over 64 MB download in pieces; 1 = off</span></label>
+          <label class="check" style="align-self:center"><input type="checkbox" data-k="reuse_hf_cache" ${s.reuse_hf_cache ? "checked" : ""}> Reuse files already in the Hugging Face cache</label></div>
           <label class="check"><input type="checkbox" data-k="verify_checksums" ${s.verify_checksums ? "checked" : ""}> Verify SHA-256 checksums after download</label>
           <label class="field">llama.cpp folder <span class="hint">optional - auto-cloned to ~/.modeler/llama.cpp</span><div class="input-group"><input data-k="llama_cpp_dir" id="sLl" value="${esc(s.llama_cpp_dir)}"><button class="btn" id="sLlPick">${icon("folder")}</button></div></label>
         </div>
         <div class="card col glow" style="gap:14px"><h3>${icon("update")} Updates</h3>
           <div class="desc" style="margin:0">Modeler checks this folder for a newer <span class="mono">Modeler-x.y.z.dmg</span> / <span class="mono">.AppImage</span>. Running v<b>${esc(sys.version)}</b>.</div>
           <label class="field">Updates folder<div class="input-group"><input data-k="update_dir" id="sUp" value="${esc(s.update_dir)}" placeholder="${esc(s.update_dir_default)}"><button class="btn" id="sUpPick">${icon("folder")}</button></div></label>
+          <label class="field">GitHub repository <span class="hint">optional · owner/name - also checks its latest release</span><input data-k="update_github_repo" value="${esc(s.update_github_repo || "")}" placeholder="you/modeler"></label>
           <label class="check"><input type="checkbox" data-k="auto_check_updates" ${s.auto_check_updates ? "checked" : ""}> Check automatically</label>
           <div class="row"><button class="btn" id="sCheck">${icon("refresh")} Check now</button><span id="sUpRes" class="small muted"></span></div>
+        </div>
+        <div class="card col" style="gap:14px"><h3>${icon("cloud")} RunPod cost guard</h3>
+          <div class="grid g2"><label class="field">Monthly budget ($) <span class="hint">0 = no cap</span><input type="number" min="0" step="1" data-k="monthly_budget" value="${s.monthly_budget}"></label>
+          <label class="field">Auto-stop new pods when idle<select data-k="idle_stop_minutes">${[[0, "Never"], [15, "after 15 min"], [30, "after 30 min"], [60, "after 1 hour"], [120, "after 2 hours"], [240, "after 4 hours"]].map(([v, l]) => `<option value="${v}" ${v === s.idle_stop_minutes ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
+          <label class="check"><input type="checkbox" data-k="budget_auto_stop" ${s.budget_auto_stop ? "checked" : ""}> Terminate all pods when the monthly budget is used up</label>
+          <div class="small dim" style="margin-top:-8px">When off, the budget only blocks new launches and scale-ups.</div>
+          <div class="small dim">Spend counts every pod from creation to termination at the price shown when it was launched. Check runpod.io for exact billing.</div>
+        </div>
+        <div class="card col" style="gap:10px"><h3>${icon("gauge")} Planner calibration</h3>
+          ${Object.keys(cal).length ? `<div class="table-wrap"><table><thead><tr><th>Hardware</th><th>Speed vs prediction</th><th>Tests</th><th></th></tr></thead><tbody>${Object.entries(cal).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td><b>×${v.factor.toFixed(2)}</b></td><td>${v.samples.length}</td><td><button class="btn sm ghost" data-uncal="${esc(k)}">Reset</button></td></tr>`).join("")}</tbody></table></div>`
+            : `<div class="small muted">Not calibrated yet. Run a <b>Speed test</b> on a deployed endpoint (Deploy page) and press <i>Calibrate planner</i>; capacity plans then use your measured speed for that GPU.</div>`}
         </div>
         <div class="card"><h3>${icon("cpu")} This machine</h3><div class="chips mt-s">${Object.entries(sys.tools).map(([t, ok]) => `<span class="pill ${ok ? "green" : ""}">${esc(t)}</span>`).join("")}</div>
           <div class="small muted mt-s">${esc(sys.cpu)} · ${sys.ram_gb} GB · ${esc(sys.os)} ${esc(sys.os_version)}</div></div>
@@ -974,14 +1378,15 @@ async function viewSettings(root) {
   $$("[data-clear]", root).forEach((b) => (b.onclick = () => { cleared.add(b.dataset.clear); b.textContent = "Will clear"; b.disabled = true; }));
   $("#sSave", root).onclick = async () => {
     const patch = {};
-    $$("[data-k]", root).forEach((i) => (patch[i.dataset.k] = i.type === "checkbox" ? i.checked : i.type === "number" ? +i.value : i.value));
+    $$("[data-k]", root).forEach((i) => (patch[i.dataset.k] = i.type === "checkbox" ? i.checked : i.type === "number" || i.dataset.k === "idle_stop_minutes" ? +i.value : i.value));
     $$("[data-secret]", root).forEach((i) => { if (i.value.trim()) patch[i.dataset.secret] = i.value.trim(); else if (cleared.has(i.dataset.secret)) patch[i.dataset.secret] = ""; });
     try { S.settings = await api("/api/settings", { method: "POST", body: patch }); toast("Settings saved", "ok"); viewSettings(root); checkUpdates(true); }
     catch (e) { toastErr(e); }
   };
+  $$("[data-uncal]", root).forEach((b) => (b.onclick = async () => { await api(`/api/calibration?key=${encodeURIComponent(b.dataset.uncal)}`, { method: "DELETE" }); toast("Calibration reset", "ok"); viewSettings(root); }));
   $("#sCheck", root).onclick = async () => {
     const r = await checkUpdates(true);
-    $("#sUpRes", root).textContent = r?.available ? `v${r.latest} available` : r?.error ? `${r.error}: ${r.folder}` : `Up to date${r?.latest ? ` (newest in folder: v${r.latest})` : ""}`;
+    $("#sUpRes", root).textContent = r?.available ? `v${r.latest} available` : r?.remote ? `v${r.remote.latest} available on GitHub` : r?.error && !r?.remote_error ? `${r.error}: ${r.folder}` : `Up to date${r?.latest ? ` (newest in folder: v${r.latest})` : ""}${r?.remote_error ? ` · GitHub: ${r.remote_error}` : ""}`;
   };
 }
 
@@ -1004,7 +1409,23 @@ async function checkUpdates(force = false) {
         document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:#9aa0c3;font:16px -apple-system"><div style="text-align:center"><div class="spinner" style="width:36px;height:36px"></div><p>Installing v${esc(r.latest)} - Modeler will reopen in a moment…</p></div></div>`;
       } catch (e) { toastErr(e); }
     };
+  } else if (r.remote) {
+    const rem = r.remote;
+    const job = rem.downloading ? (await api("/api/downloads").catch(() => [])).find((j) => j.id === rem.downloading) : null;
+    const pct = job?.total ? (100 * job.downloaded) / job.total : 0;
+    b.innerHTML = `<span class="dot"></span><div class="grow"><b>Modeler v${esc(rem.latest)} is on GitHub</b> <span class="muted">- you're on v${esc(r.current)} · ${fmtBytes(rem.size)}${job ? ` · downloading ${pct.toFixed(0)}%${job.status === "waiting_network" ? " (waiting for network)" : ""}` : ""}</span>
+      ${rem.html_url ? `<a href="${esc(rem.html_url)}" target="_blank" class="small">release notes ↗</a>` : ""}</div>
+      <button class="btn sm ghost" id="upLater">Later</button>${job ? "" : `<button class="btn sm primary" id="upDl">${icon("download")} Download update</button>`}`;
+    b.classList.add("show");
+    $("#upLater").onclick = () => { b.classList.remove("show"); clearInterval(S.updPoll); };
+    $("#upDl")?.addEventListener("click", async () => {
+      try { await api("/api/update/download", { method: "POST" }); toast("Downloading the update - it resumes by itself if the connection drops", "ok"); checkUpdates(true); }
+      catch (e) { toastErr(e); }
+    });
+    clearInterval(S.updPoll);
+    if (job) S.updPoll = setInterval(() => checkUpdates(true), 3000);  // switches to "Update & restart" when done
   } else b.classList.remove("show");
+  if (r.available) clearInterval(S.updPoll);
   return r;
 }
 
@@ -1030,7 +1451,7 @@ async function updateSidebar() {
 
 const VIEWS = {
   home: viewHome, discover: viewDiscover, downloads: viewDownloads, library: viewLibrary, analyze: viewAnalyze,
-  assistant: viewAssistant, quantize: viewQuantize, designer: (root, ctx) => renderDesigner(root, ctx, { api, go, take, loadLibrary }),
+  assistant: viewAssistant, quantize: viewQuantize, designer: (root, ctx) => renderDesigner(root, ctx, { api, go, take, loadLibrary, openCloudRun }),
   deploy: viewDeploy, playground: viewPlayground, settings: viewSettings,
 };
 

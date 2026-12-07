@@ -31,6 +31,8 @@ PYTHONPATH="$ROOT" uv run --with "pyinstaller>=6.6" --with "pywebview[qt]>=5.0" 
   --collect-submodules uvicorn \
   --collect-all webview \
   --collect-submodules qtpy \
+  --collect-submodules keyring --hidden-import keyring.backends.SecretService \
+  --collect-submodules secretstorage --collect-submodules jeepney \
   --distpath "$BUILD/dist" --workpath "$BUILD/work" --specpath "$BUILD" \
   "$ROOT/packaging/launcher.py"
 rm -f modeler/_build_info.json

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import subprocess
@@ -18,7 +19,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, agents, capacity, deploy, distill, gemini, library, quantize, runpod, updater
+from . import __version__, agents, bench, capacity, cloudrun, deploy, distill, gemini, library, quality, quantize, runpod, updater
 from .config import Settings
 from .downloader import DownloadManager, FileItem, filename_from_url, is_online
 from .hf import HFClient, parse_repo
@@ -35,6 +36,8 @@ class AppState:
         self.jobs = JobRunner()
         self.downloads = DownloadManager(settings)
         self.endpoints = deploy.EndpointRegistry(self.jobs)
+        self.bench = bench.BenchRunner()
+        self.cloud = cloudrun.CloudRunner(self.endpoints, self.jobs, self.downloads, settings)
         self.window = None  # pywebview window when running as a desktop app
 
     def hf(self) -> HFClient:
@@ -110,6 +113,8 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
     @app.on_event("startup")
     def _startup():
         state.downloads.start()
+        state.endpoints.start_monitor(state.settings)
+        state.cloud.resume()
 
     @app.on_event("shutdown")
     def _shutdown():
@@ -172,7 +177,33 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
     # ------------------------------------------------------------ updates
     @app.get("/api/update/check")
     def update_check():
-        return updater.check(state.settings.get("update_dir"))
+        info = updater.check(state.settings.get("update_dir"))
+        repo = state.settings.get("update_github_repo")
+        if repo:
+            remote = updater.check_github(repo)
+            newest_local = updater.parse_version(info["latest"]) if info.get("latest") else (0,)
+            if remote.get("available") and updater.parse_version(remote["latest"]) > newest_local:
+                remote["downloading"] = next((j["id"] for j in state.downloads.list()
+                                              if j["name"] == remote["file_name"] and j["status"] not in ("cancelled",)), None)
+                info["remote"] = remote
+            elif remote.get("error"):
+                info["remote_error"] = remote["error"]
+        return info
+
+    @app.post("/api/update/download")
+    def update_download():
+        repo = state.settings.get("update_github_repo")
+        remote = updater.check_github(repo) if repo else {"error": "no GitHub repository configured"}
+        if not remote.get("available"):
+            _err(409, remote.get("error") or "already up to date")
+        folder = Path(state.settings.get("update_dir") or updater.default_update_dir()).expanduser()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            job = state.downloads.add(remote["file_name"], str(folder),
+                                      [FileItem(url=remote["url"], rel_path=remote["file_name"], size=remote.get("size"))])
+        except (OSError, ValueError) as exc:
+            _err(422, str(exc))
+        return {"job": job.to_dict(), "folder": str(folder)}
 
     @app.post("/api/update/install")
     def update_install():
@@ -223,6 +254,16 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
                    403: "Access denied - this model is gated; accept its license on huggingface.co",
                    404: "Repository not found"}.get(code, str(exc))
             _err(code if code in (401, 403, 404) else 502, msg)
+        except httpx.HTTPError as exc:
+            _err(502, f"Hugging Face unreachable: {exc}")
+
+    @app.get("/api/hf/quantized")
+    def hf_quantized(repo: str):
+        try:
+            repo_id, _ = parse_repo(repo)
+            return state.hf().find_quantized(repo_id)
+        except ValueError as exc:
+            _err(422, str(exc))
         except httpx.HTTPError as exc:
             _err(502, f"Hugging Face unreachable: {exc}")
 
@@ -295,6 +336,35 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
         roots |= {str(Path(j.dest_dir).parent) for j in state.downloads.jobs.values()}
         return library.scan(sorted(r for r in roots if r))
 
+    def _library_roots() -> list[str]:
+        roots = {state.settings.get("download_dir")}
+        roots |= {str(Path(j.dest_dir).parent) for j in state.downloads.jobs.values()}
+        return sorted(r for r in roots if r)
+
+    @app.get("/api/library/disk")
+    def library_disk():
+        roots = _library_roots()
+        models = library.scan(roots)
+        scores = quality.load_results()
+        return {"drives": library.disk_usage(roots, models),
+                "models_bytes": sum(m["size"] for m in models), "count": len(models),
+                "quality": {m["path"]: scores[m["path"]] for m in models if m["path"] in scores}}
+
+    @app.post("/api/library/trash")
+    def library_trash(body: dict = Body(...)):
+        path = str(Path(body.get("path", "")).expanduser())
+        if path not in {m["path"] for m in library.scan(_library_roots())}:
+            _err(422, "only models listed in your Library can be removed")
+        busy = [j for j in state.downloads.jobs.values() if j.dest_dir == path and j.status in
+                ("downloading", "waiting_network", "verifying", "queued")]
+        if busy:
+            _err(409, "this model is still downloading - pause or cancel the download first")
+        try:
+            where = library.move_to_trash(path)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _err(500, f"could not move to the Trash: {exc}")
+        return {"ok": True, "trash": where}
+
     # ------------------------------------------------------------ capacity & analysis
     @app.get("/api/gpus")
     def gpus():
@@ -326,7 +396,7 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
         except httpx.HTTPError as exc:
             _err(502, f"Could not fetch model metadata: {exc}")
         usage = capacity.UsageProfile.from_dict(body.get("usage") or {})
-        return capacity.plan(spec, usage, state.system())
+        return capacity.plan(spec, usage, state.system(), calibration=bench.factors())
 
     @app.post("/api/analyze")
     def analyze(body: dict = Body(...)):
@@ -394,11 +464,18 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
             cmd = agents.build_command(
                 agent, body.get("prompt", ""), continue_session=bool(body.get("continue")),
                 permission_mode=body.get("permission_mode") or state.settings.get("claude_permission_mode"),
+                model=state.settings.get("gemini_cli_model") if agent == "gemini" else "",
             )
         except (ValueError, FileNotFoundError) as exc:
             _err(422, str(exc))
+        env = None
+        if agent == "gemini":
+            key = state.settings.get("gemini_api_key")
+            if not key and not (Path.home() / ".gemini").is_dir():
+                _err(422, "Gemini CLI needs a Gemini API key - add it in Settings (or run `gemini` once to sign in with Google)")
+            env = {"GEMINI_API_KEY": key or None}
         title = f"{agents.AGENTS[agent]['label']} · {cwd.name}"
-        job = state.jobs.start("agent", title, cmd, cwd=str(cwd), transform=agents.transform_for(agent),
+        job = state.jobs.start("agent", title, cmd, cwd=str(cwd), transform=agents.transform_for(agent), env=env,
                                meta={"agent": agent, "prompt": body.get("prompt", "")[:500]})
         return job.summary()
 
@@ -443,6 +520,135 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
             _err(422, str(exc))
         return ep.public()
 
+    @app.get("/api/costs")
+    def costs():
+        budget = float(state.settings.get("monthly_budget") or 0)
+        return {**state.endpoints.budget_status(budget), "events": state.endpoints.events[-20:],
+                "auto_stop": state.settings.get("budget_auto_stop"), "idle_default": state.settings.get("idle_stop_minutes"),
+                "jobs": [{"job_id": e.job_id, "title": e.launch.get("title", e.name), "price_hr": e.price_hr,
+                          "created": e.created, "max_hours": e.launch.get("max_hours"), "status": e.status}
+                         for e in state.endpoints.job_pods()]}
+
+    def _ep(ep_id: str) -> deploy.Endpoint:
+        try:
+            return state.endpoints.get(ep_id)
+        except KeyError:
+            _err(404, "unknown endpoint")
+
+    @app.post("/api/endpoints/{ep_id}/scale")
+    def scale_endpoint(ep_id: str, body: dict = Body(...)):
+        _ep(ep_id)
+        try:
+            ep = state.endpoints.scale(ep_id, int(body.get("replicas", 1)), state.settings.get("runpod_api_key"),
+                                       state.settings.get("hf_token"), float(state.settings.get("monthly_budget") or 0))
+        except (ValueError, deploy.BudgetError) as exc:
+            _err(409, str(exc))
+        except (runpod.RunPodError, httpx.HTTPError) as exc:
+            _err(502, str(exc))
+        return ep.public()
+
+    @app.post("/api/endpoints/{ep_id}/autoscale")
+    def autoscale_endpoint(ep_id: str, body: dict = Body(...)):
+        ep = _ep(ep_id)
+        if ep.kind == "runpod" and body.get("enabled"):
+            try:
+                ep = state.endpoints.ensure_group(ep_id)
+            except ValueError as exc:
+                _err(409, str(exc))
+        if ep.kind != "group":
+            _err(409, "autoscaling works for RunPod deployments")
+        lo = max(1, int(body.get("min", 1)))
+        hi = max(lo, min(deploy.MAX_REPLICAS, int(body.get("max", 4))))
+        ep.autoscale.update(enabled=bool(body.get("enabled")), min=lo, max=hi, target=max(1, int(body.get("target", 16))))
+        state.endpoints._save()
+        return ep.public()
+
+    @app.post("/api/endpoints/{ep_id}/idle")
+    def idle_endpoint(ep_id: str, body: dict = Body(...)):
+        ep = _ep(ep_id)
+        ep.idle_stop_min = max(0, int(body.get("minutes", 0)))
+        state.endpoints._save()
+        return ep.public()
+
+    def _bench_prediction(ep: deploy.Endpoint, users: int, prompt_tokens: int, max_tokens: int) -> dict | None:
+        if ep.kind in ("runpod", "group"):
+            launch = ep.launch or (state.endpoints.endpoints[ep.group].launch if ep.group in state.endpoints.endpoints else {})
+            if not launch:
+                return None
+            hw = bench.gpu_hardware(launch["gpu_type_id"], launch["gpu_count"])
+            if not hw:
+                return None
+            key, hardware = hw
+            precision = bench.QUANT_PRECISION.get(launch.get("quantization"), "bf16")
+            repo = launch["model"]
+            cfg = state.hf().get_text(repo, "config.json")
+            if not cfg:
+                return None
+            # pre-quantized repos report packed parameter counts: estimate from the architecture instead
+            params = None if precision == "int4" else state.hf().model_info(repo).get("params")
+            spec = capacity.spec_from_config(json.loads(cfg), name=repo, params=params)
+            replicas = max(1, len(state.endpoints.members_of(ep)) if ep.kind == "group" else 1)
+            per = math.ceil(users / replicas)
+            label = f"{launch['gpu_count']}× {launch['gpu_type_id']}"
+        elif ep.kind == "local" and ep.source_path:
+            acc = (state.system().get("accelerator") or {})
+            hardware = {"bandwidth_gbs": acc.get("bandwidth_gbs", 50), "tflops": acc.get("tflops", 1)}
+            spec = capacity.spec_from_local(ep.source_path)
+            precision = "native" if spec.disk_bytes else "bf16"
+            key, per, label = "local", users, acc.get("name") or "this computer"
+        else:
+            return None
+        pred = bench.predict(spec, hardware, precision, per, prompt_tokens, max_tokens)
+        factor = bench.factors().get(key, 1.0)
+        return {"key": key, "hardware": label, "precision": precision, "users_per_replica": per,
+                "per_user_tps": pred["per_user_tps"], "ttft_s": pred["ttft_s"],
+                "calibrated_tps": pred["per_user_tps"] * factor, "factor": factor}
+
+    @app.post("/api/endpoints/{ep_id}/bench")
+    def bench_endpoint(ep_id: str, body: dict = Body(default={})):
+        ep = _ep(ep_id)
+        users = max(1, min(256, int(body.get("users", 4))))
+        rounds = max(1, min(10, int(body.get("rounds", 2))))
+        prompt_tokens = max(16, min(32000, int(body.get("prompt_tokens", 512))))
+        max_tokens = max(16, min(4096, int(body.get("max_tokens", 256))))
+
+        def target():
+            r = state.endpoints.route(ep_id)
+            return r.base_url, r.api_key, r.model
+
+        run = state.bench.start(ep.name, target, users, rounds, prompt_tokens, max_tokens,
+                                prediction=lambda: _bench_prediction(ep, users, prompt_tokens, max_tokens),
+                                meta={"endpoint": ep_id})
+        return run
+
+    @app.get("/api/bench/{run_id}")
+    def bench_get(run_id: str):
+        try:
+            return state.bench.get(run_id)
+        except KeyError:
+            _err(404, "unknown load test")
+
+    @app.get("/api/calibration")
+    def calibration_get():
+        return bench.load_calibration()
+
+    @app.post("/api/calibration")
+    def calibration_save(body: dict = Body(...)):
+        try:
+            run = state.bench.get(body.get("run_id", ""))
+        except KeyError:
+            _err(404, "unknown load test")
+        pred, res = run.get("prediction") or {}, run.get("result") or {}
+        if not pred.get("per_user_tps") or not res.get("per_user_tps"):
+            _err(422, "this test has no prediction to compare with (custom endpoints can't be calibrated)")
+        return bench.save_calibration(pred["key"], res["per_user_tps"], pred["per_user_tps"],
+                                      note=f"{run['label']}: {res['users']} users")
+
+    @app.delete("/api/calibration")
+    def calibration_reset(key: str | None = None):
+        bench.reset_calibration(key)
+        return {"ok": True}
+
     @app.delete("/api/endpoints/{ep_id}")
     def stop_endpoint(ep_id: str):
         try:
@@ -473,8 +679,13 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
                 gpu_count=int(body.get("gpu_count", 1)), max_model_len=int(body.get("max_model_len", 8192)),
                 hf_token=state.settings.get("hf_token"), cloud_type=body.get("cloud_type", "SECURE"),
                 quantization=body.get("quantization") or None, price_hr=body.get("price_hr"),
-                volume_gb=int(body.get("volume_gb", 100)),
+                volume_gb=int(body.get("volume_gb", 100)), replicas=int(body.get("replicas", 1)),
+                idle_stop_min=int(body["idle_stop_min"]) if body.get("idle_stop_min") is not None
+                else int(state.settings.get("idle_stop_minutes") or 0),
+                budget=float(state.settings.get("monthly_budget") or 0), expected=body.get("expected") or None,
             )
+        except deploy.BudgetError as exc:
+            _err(409, str(exc))
         except (ValueError, KeyError) as exc:
             _err(422, str(exc))
         except (runpod.RunPodError, httpx.HTTPError) as exc:
@@ -484,9 +695,11 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
     @app.post("/api/chat")
     async def chat(body: dict = Body(...)):
         try:
-            ep = state.endpoints.get(body.get("endpoint_id", ""))
+            ep = state.endpoints.route(body.get("endpoint_id", ""))
         except KeyError:
             _err(404, "choose an endpoint")
+        except RuntimeError as exc:
+            _err(503, str(exc))
         payload = {
             "model": ep.model or "default",
             "messages": body.get("messages", []),
@@ -511,6 +724,113 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
                 yield f"data: {json.dumps({'error': str(exc) or type(exc).__name__})}\n\n"
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+    # ------------------------------------------------------------ quality check
+    @app.post("/api/quality")
+    def quality_run(body: dict = Body(...)):
+        baseline, candidate = body.get("baseline", ""), body.get("candidate", "")
+        if not baseline or not candidate:
+            _err(422, "choose the original model and the new one")
+        out = str(Path(body.get("out_dir") or (Path(candidate).expanduser().parent / ".modeler-quality" /
+                                                 Path(candidate).name)).expanduser())
+        try:
+            plan = quality.build(baseline, candidate, out, state.system().get("kind", "cpu"), body.get("text_path") or None)
+            quality.write(out, plan["files"])
+        except (ValueError, OSError) as exc:
+            _err(422, str(exc))
+
+        def done(job):
+            res = quality.parse(job.lines)
+            if res.get("score") is not None:
+                quality.save_result(candidate, baseline, res)
+
+        job = state.jobs.start("quality", f"Quality · {Path(candidate).name} vs {Path(baseline).name}", plan["cmd"],
+                               cwd=out, env={"HF_TOKEN": state.settings.get("hf_token") or None},
+                               meta={"baseline": baseline, "candidate": candidate}, on_exit=done)
+        return {"job": job.summary(), "notes": plan["notes"], "runtimes": plan["runtimes"], "out_dir": out}
+
+    @app.get("/api/quality/{job_id}")
+    def quality_result(job_id: str):
+        try:
+            job = state.jobs.get(job_id)
+        except KeyError:
+            _err(404, "unknown job")
+        return {**quality.parse(job.lines), "status": job.status}
+
+    @app.get("/api/quality")
+    def quality_all():
+        return quality.load_results()
+
+    # ------------------------------------------------------------ RunPod batch jobs (GPU quantization, distillation)
+    def _cloud_params_b(body: dict) -> float:
+        if body.get("params_b"):
+            return float(body["params_b"])
+        try:
+            return _resolve_spec(state, {"repo": body["repo"]}).params_b
+        except Exception:  # noqa: BLE001 - the estimate is only a hint
+            return 7.0
+
+    @app.post("/api/cloudrun/suggest")
+    def cloudrun_suggest(body: dict = Body(...)):
+        kind = body.get("kind", "quantize")
+        if kind == "distill":
+            _, _, cfg = distill.validate(body.get("pipeline") or {})
+            sizes = {}
+            for role in ("teacher", "student"):
+                m = (cfg.get(role) or {}).get("model")
+                if m and cloudrun.is_repo_id(m) and not (role == "teacher" and cfg[role].get("source") == "endpoint"):
+                    sizes[role] = _cloud_params_b({"repo": m})
+            params = sizes.get("student", 1.0)
+            est = cloudrun.estimate(kind, params, "lora" if "lora" in cfg else "", teacher_b=sizes.get("teacher", 0.0))
+            params += sizes.get("teacher", 0.0)
+        else:
+            params = _cloud_params_b(body)
+            est = cloudrun.estimate(kind, params, body.get("method", ""))
+        options = []
+        for g in capacity.load_gpus():
+            for n in ((1,) if kind == "distill" else (1, 2, 4)):
+                if g.vram_gb * n >= est["vram_gb"]:
+                    options.append({"gpu_id": g.id, "name": g.name, "count": n, "vram_gb": g.vram_gb * n,
+                                    "price_hr": round(g.price_hr * n, 3),
+                                    "community_price_hr": round(g.community_price_hr * n, 3) if g.community_price_hr else None,
+                                    "est_cost": round(g.price_hr * n * est["hours"], 2)})
+                    break
+        options.sort(key=lambda o: o["price_hr"])
+        return {"params_b": round(params, 2), **est, "options": options[:8],
+                "has_key": bool(state.settings.get("runpod_api_key")),
+                "dest": str(Path(state.settings.get("download_dir")).expanduser())}
+
+    def _cloud_launch(spec: dict, body: dict):
+        try:
+            job = state.cloud.launch(
+                spec, gpu_type_id=body["gpu_id"], gpu_count=int(body.get("gpu_count", 1)),
+                cloud_type=body.get("cloud_type", "SECURE"), max_hours=float(body.get("max_hours", 4)),
+                price_hr=float(body["price_hr"]) if body.get("price_hr") else None,
+                dest=body.get("out_dir") or state.settings.get("download_dir"), volume_gb=int(body.get("volume_gb", 100)))
+        except deploy.BudgetError as exc:
+            _err(409, str(exc))
+        except (cloudrun.CloudRunError, ValueError, KeyError) as exc:
+            _err(422, str(exc))
+        except (runpod.RunPodError, httpx.HTTPError) as exc:
+            _err(502, str(exc))
+        return {"job": job.summary()}
+
+    @app.post("/api/cloudrun/quantize")
+    def cloudrun_quantize(body: dict = Body(...)):
+        try:
+            repo, _ = parse_repo(body.get("repo", ""))
+            spec = cloudrun.quantize_spec(body.get("method", ""), repo, body.get("options") or {})
+        except (cloudrun.CloudRunError, ValueError) as exc:
+            _err(422, str(exc))
+        return _cloud_launch(spec, body)
+
+    @app.post("/api/cloudrun/distill")
+    def cloudrun_distill(body: dict = Body(...)):
+        try:
+            spec = cloudrun.distill_spec(body.get("pipeline") or {})
+        except cloudrun.CloudRunError as exc:
+            _err(422, str(exc))
+        return _cloud_launch(spec, body)
 
     # ------------------------------------------------------------ distillation
     @app.post("/api/distill/compile")

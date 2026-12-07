@@ -123,3 +123,66 @@ def test_filename_helpers():
     assert filename_from_url("https://h/") == "download.bin"
     assert _filename_from_disposition('attachment; filename="weights.safetensors"') == "weights.safetensors"
     assert _filename_from_disposition("attachment; filename*=UTF-8''a%2Fb.bin") == "b.bin"
+
+
+def test_parallel_segments_and_segment_resume(tmp_path, server):
+    data, sha = server.add("/seg.bin", 2_000_000)
+    server.drop_range[("/seg.bin", "bytes=500000-999999")] = 200_000  # second connection drops part-way
+    m = manager(tmp_path)
+    m.segment_min = 400_000
+    job = m.add("seg", str(tmp_path / "out"), [FileItem(url=server.url + "/seg.bin", rel_path="seg.bin",
+                                                         size=len(data), sha256=sha)])
+    assert wait_for(lambda: job.status == "completed")
+    assert (tmp_path / "out/seg.bin").read_bytes() == data
+    ranges = {r for p, r in server.requests if p == "/seg.bin"}
+    assert {"bytes=0-0", "bytes=0-499999", "bytes=500000-999999", "bytes=1000000-1499999",
+            "bytes=1500000-1999999"} <= ranges
+    assert "bytes=700000-999999" in ranges  # only the dropped segment resumed, from where it stopped
+    assert job.files[0].segments is None
+
+
+def test_segments_survive_restart(tmp_path, server):
+    data, sha = server.add("/r.bin", 1_600_000)
+    m = manager(tmp_path)
+    m.segment_min = 400_000
+    server.status["/r.bin"] = 503
+    item = FileItem(url=server.url + "/r.bin", rel_path="r.bin", size=len(data), sha256=sha)
+    # simulate an earlier session that got half of each segment
+    out = tmp_path / "out"
+    out.mkdir()
+    part = out / "r.bin.part"
+    part.write_bytes(b"\0" * len(data))
+    item.segments = []
+    with open(part, "r+b") as fh:
+        for start in range(0, len(data), 400_000):
+            fh.seek(start)
+            fh.write(data[start:start + 200_000])
+            item.segments.append([start, start + 399_999, 200_000])
+    del server.status["/r.bin"]
+    job = m.add("r", str(out), [item])
+    assert wait_for(lambda: job.status == "completed")
+    assert (out / "r.bin").read_bytes() == data
+    assert "bytes=200000-399999" in {r for p, r in server.requests if p == "/r.bin"}
+
+
+def test_reuses_hf_cache_blob(tmp_path, server, monkeypatch):
+    data, sha = server.add("/w.safetensors", 100_000)
+    blobs = tmp_path / "hf-cache" / "models--org--m" / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / sha).write_bytes(data)
+    m = manager(tmp_path)
+    job = m.add("m", str(tmp_path / "out"), [FileItem(url=server.url + "/w.safetensors", rel_path="w.safetensors",
+                                                      size=len(data), sha256=sha)], source="hf", repo="org/m")
+    assert wait_for(lambda: job.status == "completed")
+    assert (tmp_path / "out/w.safetensors").read_bytes() == data
+    assert job.files[0].reused and not any(p == "/w.safetensors" for p, _ in server.requests)
+
+
+def test_refuses_when_disk_is_full(tmp_path, server, monkeypatch):
+    import pytest
+    from modeler import downloader
+
+    monkeypatch.setattr(downloader, "free_bytes", lambda p: 10_000)
+    m = manager(tmp_path)
+    with pytest.raises(downloader.DiskFullError, match="Not enough disk space"):
+        m.add("x", str(tmp_path / "out"), [FileItem(url=server.url + "/x", rel_path="x.bin", size=5_000_000_000)])

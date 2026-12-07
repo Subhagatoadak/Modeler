@@ -116,3 +116,31 @@ class HFClient:
             if r.status_code != 200:
                 return None
             return r.text[:limit]
+
+    def find_quantized(self, repo: str, methods: tuple[str, ...] = ("awq", "gptq"), limit: int = 8) -> list[dict]:
+        """Pre-quantized INT4 versions of `repo` that vLLM can serve (AWQ / GPTQ), best match first.
+
+        Ranking: same organisation first, then repos named exactly "<name>-AWQ"/"-GPTQ-Int4", then downloads.
+        """
+        base = repo.split("/")[-1]
+        org = repo.split("/")[0] if "/" in repo else ""
+        seen: dict[str, dict] = {}
+        for method in methods:
+            try:
+                found = self.search(f"{base}-{method}", limit=30)
+                found += self.search(base, limit=40, filter_tag=method)
+            except httpx.HTTPError:
+                continue
+            for m in found:
+                rid = m.get("id") or ""
+                low = rid.lower()
+                if base.lower() not in low or method not in low or rid in seen:
+                    continue
+                if any(x in low for x in ("gguf", "mlx", "exl2", "onnx", "int8", "8bit", "w8a")):
+                    continue
+                name = rid.split("/")[-1].lower()
+                exact = name in (f"{base}-{method}".lower(), f"{base}-{method}-int4".lower(), f"{base}-int4-{method}".lower())
+                seen[rid] = {"id": rid, "method": method, "downloads": m.get("downloads", 0),
+                             "same_org": bool(org) and rid.split("/")[0].lower() == org.lower(), "exact": exact}
+        ranked = sorted(seen.values(), key=lambda m: (not m["same_org"], not m["exact"], -m["downloads"]))
+        return ranked[:limit]
