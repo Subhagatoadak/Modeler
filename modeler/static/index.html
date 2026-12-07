@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Modeler</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="aurora"><span></span><span></span><span></span></div>
+  <div class="grain"></div>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.66 5v10L12 22l-8.66-5V7z"/><path d="M12 22V12M20.66 7L12 12 3.34 7"/></svg></div>
+        <div><b>Modeler</b><small>AI model studio</small></div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="sidebar-foot" id="sidefoot"></div>
+    </aside>
+    <main class="main" id="main">
+      <header class="topbar">
+        <div><h1 id="title">Home</h1><div class="sub" id="subtitle"></div></div>
+        <div class="spacer"></div>
+        <div id="topActions" class="row"></div>
+        <span id="netPill" class="pill"><span class="d"></span>…</span>
+      </header>
+      <div class="update-banner" id="updateBanner"></div>
+      <div class="content" id="view"></div>
+    </main>
+  </div>
+  <div class="drawer-bg" id="drawerBg"></div>
+  <div class="drawer" id="drawer"></div>
+  <div class="modal-bg" id="modalBg"></div>
+  <div class="modal" id="modal"></div>
+  <div class="toasts" id="toasts"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
