@@ -850,6 +850,27 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
+    @app.post("/api/helper/advice")
+    def helper_advice(body: dict = Body(...)):
+        """Expert advice on a Playground session (streams like /api/helper/chat)."""
+        try:
+            messages = helper.advice_context(state, body)
+            provider = helper.resolve(state, body.get("provider"))
+        except helper.HelperError as exc:
+            _err(400, str(exc))
+        system = helper.ADVICE_SYSTEM.format(guide=helper.APP_GUIDE)
+
+        def events():
+            yield f"data: {json.dumps({'provider': provider})}\n\n"
+            try:
+                for piece in helper.stream(state, provider, system, messages):
+                    yield f"data: {json.dumps({'t': piece})}\n\n"
+            except helper.HelperError as exc:
+                yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
     @app.post("/api/endpoints/{ep_id}/relaunch")
     def endpoint_relaunch(ep_id: str, body: dict = Body(...)):
         ep = _ep(ep_id)

@@ -13,7 +13,7 @@ A desktop studio for open-weight AI models: **download → analyse → plan → 
 | **Distill designer** | Drag-and-drop teacher → student pipelines (logit KD, synthetic data, LoRA, eval, export, quantize) compiled to a runnable PyTorch script. Run it on this machine or on a **RunPod GPU** (the trained student downloads back). |
 | **Deploy** | One-click local servers (MLX, llama.cpp, vLLM, Ollama, and a **Task server** for non-chat models) or vLLM pods on RunPod with a private API key. Add or remove replicas on a running deployment, or let autoscaling follow vLLM's queue. Finds pre-quantized AWQ/GPTQ repos when the plan says INT4. **Speed test** measures real tok/s and time to first token under load. |
 | **Cost guard** | Live spend for the month, idle auto-stop per deployment (default 30 min), and a monthly budget that blocks launches and, if you choose, terminates every pod when it is used up. |
-| **Playground** | Streaming chat against any endpoint with tokens/sec and time-to-first-token, or **A/B**: the same prompt to two endpoints side by side, with votes. |
+| **Playground** | Streaming chat against any endpoint with tokens/sec and time-to-first-token, or **A/B**: the same prompt to two endpoints side by side, with votes. **Expert advice** reviews the conversation, settings and speed, then suggests fixes, a better system prompt and settings you can apply with one click. |
 | **Updater** | Checks an updates folder, and optionally a GitHub repo's releases, for a newer `Modeler-x.y.z.dmg` / `.AppImage`; downloads it (resumable) and installs it with one click. |
 
 ## AI help, everywhere
