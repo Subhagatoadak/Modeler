@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Modeler: one studio for open-weight AI models</title>
+<meta name="description" content="Download, size, quantize, fine-tune, distill and deploy open-weight AI models, all from one desktop window.">
+<meta property="og:title" content="I got tired of 12 browser tabs to ship one model, so I built a studio">
+<meta property="og:description" content="Modeler: download, size, quantize, fine-tune, distill and deploy open-weight AI models from one desktop window.">
+<meta property="og:image" content="images/01-home.jpg">
+<meta property="og:type" content="article">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ink: #0f1222; --ink-2: #3a3f58; --ink-3: #6b7090;
+    --bg: #fbfaff; --card: #ffffff; --line: #ebe8f5;
+    --violet: #7c3aed; --pink: #ec4899; --orange: #f97316; --teal: #0d9488; --blue: #2563eb;
+    --grad: linear-gradient(120deg, #8b5cf6 0%, #d946ef 45%, #ec4899 75%, #fb7185 100%);
+    --radius: 20px;
+    --shadow: 0 1px 2px rgba(20,16,60,.04), 0 12px 40px -12px rgba(76,29,149,.18);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; color: var(--ink);
+    background: var(--bg); line-height: 1.7; font-size: 18px; -webkit-font-smoothing: antialiased;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+    background:
+      radial-gradient(900px 500px at 85% -5%, rgba(236,72,153,.10), transparent 60%),
+      radial-gradient(800px 500px at -10% 30%, rgba(124,58,237,.08), transparent 60%),
+      radial-gradient(700px 500px at 100% 80%, rgba(13,148,136,.07), transparent 60%);
+  }
+  a { color: var(--violet); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: .86em; background: #f3effd; color: #5b21b6; padding: .12em .4em; border-radius: 6px; }
+
+  /* progress bar */
+  #progress { position: fixed; top: 0; left: 0; height: 3px; width: 0; background: var(--grad); z-index: 50; }
+
+  /* nav */
+  nav.top {
+    position: sticky; top: 0; z-index: 40; backdrop-filter: saturate(1.6) blur(14px);
+    background: rgba(251,250,255,.78); border-bottom: 1px solid var(--line);
+  }
+  nav.top .in { max-width: 1180px; margin: 0 auto; padding: 12px 24px; display: flex; align-items: center; gap: 14px; }
+  .logo { width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(135deg,#d946ef,#f97316); display: grid; place-items: center; box-shadow: 0 6px 16px -6px rgba(217,70,239,.6); }
+  .brand { font-weight: 800; font-size: 18px; letter-spacing: -.01em; }
+  .brand small { display: block; font-weight: 500; font-size: 12px; color: var(--ink-3); margin-top: -4px; }
+  nav.top .links { margin-left: auto; display: flex; gap: 22px; font-size: 15px; font-weight: 500; }
+  nav.top .links a { color: var(--ink-2); }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px; border-radius: 12px; font-weight: 600; font-size: 15px; }
+  .btn.primary { background: var(--ink); color: #fff; }
+  .btn.primary:hover { text-decoration: none; background: #252a45; }
+  .btn.ghost { background: rgba(255,255,255,.18); color: #fff; border: 1px solid rgba(255,255,255,.45); }
+  .btn.white { background: #fff; color: var(--violet); box-shadow: 0 8px 24px -8px rgba(0,0,0,.25); }
+  .btn:hover { text-decoration: none; }
+
+  /* hero */
+  header.hero { max-width: 1180px; margin: 36px auto 0; padding: 0 24px; }
+  .hero-card {
+    position: relative; overflow: hidden; border-radius: 28px; padding: 72px 64px 64px; color: #fff;
+    background: var(--grad); box-shadow: 0 30px 80px -30px rgba(190,24,93,.55);
+  }
+  .hero-card::after { content: ""; position: absolute; inset: 0; background-image: radial-gradient(rgba(255,255,255,.18) 1px, transparent 1px); background-size: 22px 22px; mask-image: linear-gradient(90deg, transparent 30%, #000); }
+  .eyebrow { display: inline-block; font-size: 13px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; background: rgba(255,255,255,.2); padding: 6px 12px; border-radius: 999px; }
+  .hero-card h1 { font-size: clamp(36px, 5.4vw, 64px); line-height: 1.05; letter-spacing: -.035em; margin: 22px 0 18px; font-weight: 800; max-width: 900px; position: relative; z-index: 1; }
+  .hero-card h1 span { opacity: .78; }
+  .hero-card p.sub { font-size: clamp(18px, 2vw, 22px); max-width: 720px; opacity: .95; margin: 0 0 30px; position: relative; z-index: 1; }
+  .hero-card .ctas { display: flex; gap: 12px; flex-wrap: wrap; position: relative; z-index: 1; }
+  .meta { display: flex; gap: 18px; margin-top: 26px; font-size: 14px; opacity: .9; position: relative; z-index: 1; flex-wrap: wrap; }
+  .hero-shot { margin: -40px auto 0; max-width: 1060px; position: relative; z-index: 2; padding: 0 24px; }
+
+  /* window frame */
+  figure { margin: 40px 0; }
+  .frame { border-radius: 16px; overflow: hidden; background: #fff; border: 1px solid var(--line); box-shadow: var(--shadow); cursor: zoom-in; transition: transform .35s ease, box-shadow .35s ease; }
+  .frame:hover { transform: translateY(-3px); box-shadow: 0 1px 2px rgba(20,16,60,.04), 0 24px 60px -16px rgba(76,29,149,.28); }
+  .frame .bar { height: 34px; display: flex; align-items: center; gap: 7px; padding: 0 14px; background: #f6f4fb; border-bottom: 1px solid var(--line); }
+  .frame .bar i { width: 11px; height: 11px; border-radius: 50%; display: block; }
+  .frame .bar i:nth-child(1) { background: #ff5f57; } .frame .bar i:nth-child(2) { background: #febc2e; } .frame .bar i:nth-child(3) { background: #28c840; }
+  .frame .bar span { margin: 0 auto; font-size: 12px; color: var(--ink-3); font-weight: 500; transform: translateX(-24px); }
+  .frame img { display: block; width: 100%; height: auto; }
+  figcaption { text-align: center; color: var(--ink-3); font-size: 15px; margin-top: 14px; }
+
+  /* layout */
+  .layout { max-width: 1180px; margin: 0 auto; padding: 40px 24px 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 56px; }
+  aside.toc { position: sticky; top: 90px; align-self: start; font-size: 14px; }
+  aside.toc b { display: block; font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 12px; }
+  aside.toc a { display: block; padding: 7px 12px; border-left: 2px solid var(--line); color: var(--ink-2); }
+  aside.toc a.on { border-color: var(--violet); color: var(--violet); font-weight: 600; background: linear-gradient(90deg, rgba(124,58,237,.07), transparent); }
+  aside.toc a:hover { text-decoration: none; color: var(--violet); }
+  article { max-width: 780px; min-width: 0; }
+  article p { color: var(--ink-2); }
+  article > section { scroll-margin-top: 90px; padding-top: 24px; }
+  .lede { font-size: 21px; color: var(--ink); }
+  .big { font-size: 26px; font-weight: 700; letter-spacing: -.02em; color: var(--ink); line-height: 1.35; margin: 32px 0; }
+  .big em { font-style: normal; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+
+  h2 { font-size: clamp(28px, 3.4vw, 38px); letter-spacing: -.025em; line-height: 1.15; margin: 56px 0 16px; display: flex; align-items: center; gap: 16px; }
+  h2 .n { flex: none; width: 44px; height: 44px; border-radius: 13px; display: grid; place-items: center; color: #fff; font-size: 18px; font-weight: 800; box-shadow: 0 8px 20px -8px currentColor; }
+  h3 { font-size: 22px; letter-spacing: -.01em; margin: 36px 0 8px; }
+  .c-blue { background: linear-gradient(135deg,#0ea5e9,#2563eb); }
+  .c-orange { background: linear-gradient(135deg,#f59e0b,#ea580c); }
+  .c-red { background: linear-gradient(135deg,#fb923c,#e11d48); }
+  .c-violet { background: linear-gradient(135deg,#a855f7,#6d28d9); }
+  .c-teal { background: linear-gradient(135deg,#06b6d4,#0f766e); }
+  .c-pink { background: linear-gradient(135deg,#f472b6,#db2777); }
+  .c-green { background: linear-gradient(135deg,#34d399,#059669); }
+
+  ul.ticks { list-style: none; padding: 0; margin: 18px 0; }
+  ul.ticks li { position: relative; padding-left: 34px; margin: 10px 0; color: var(--ink-2); }
+  ul.ticks li::before { content: ""; position: absolute; left: 0; top: 6px; width: 20px; height: 20px; border-radius: 6px; background: #ede9fe url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237c3aed' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/13px no-repeat; }
+  ul.ticks li b, article p b { color: var(--ink); }
+
+  .quote { margin: 40px 0; padding: 28px 32px; border-radius: var(--radius); background: linear-gradient(135deg, #faf5ff, #fdf2f8); border: 1px solid #f3e8ff; font-size: 22px; font-weight: 600; letter-spacing: -.01em; line-height: 1.45; position: relative; }
+  .quote::before { content: "“"; position: absolute; top: -18px; left: 22px; font-size: 80px; line-height: 1; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; font-weight: 800; }
+
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; margin: 24px 0; }
+  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px; box-shadow: 0 1px 2px rgba(20,16,60,.03); }
+  .tile h4 { margin: 0 0 6px; font-size: 17px; }
+  .tile p { margin: 0; font-size: 15.5px; line-height: 1.6; }
+  .tile .ic { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; color: #fff; margin-bottom: 12px; font-size: 17px; }
+
+  table { width: 100%; border-collapse: separate; border-spacing: 0; margin: 24px 0; font-size: 15.5px; background: #fff; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  th, td { text-align: left; padding: 13px 18px; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); background: #faf8fe; }
+  tr:last-child td { border-bottom: 0; }
+  .pill { display: inline-block; font-size: 12.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; }
+  .pill.ok { background: #dcfce7; color: #15803d; } .pill.gpu { background: #ffedd5; color: #c2410c; }
+
+  .pipeline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 20px 0; font-size: 14.5px; font-weight: 600; }
+  .pipeline span { padding: 7px 13px; border-radius: 10px; background: #fff; border: 1px solid var(--line); }
+  .pipeline i { color: var(--ink-3); font-style: normal; }
+
+  pre { background: #0f1222; color: #e7e5f7; border-radius: 16px; padding: 22px 24px; overflow-x: auto; font-family: "JetBrains Mono", monospace; font-size: 14.5px; line-height: 1.7; box-shadow: var(--shadow); }
+  pre .c { color: #8b8fb0; } pre .p { color: #f0abfc; }
+
+  .callout { display: flex; gap: 16px; padding: 22px 24px; border-radius: 16px; background: #ecfdf5; border: 1px solid #a7f3d0; margin: 28px 0; }
+  .callout .ic { font-size: 24px; line-height: 1.2; }
+  .callout p { margin: 0; color: #065f46; }
+
+  .end { margin: 80px auto 0; max-width: 1180px; padding: 0 24px; }
+  .end .card { border-radius: 28px; padding: 56px; text-align: center; color: #fff; background: linear-gradient(120deg,#1e1b4b,#4c1d95 50%,#831843); position: relative; overflow: hidden; }
+  .end h2 { justify-content: center; color: #fff; margin: 0 0 14px; }
+  .end p { max-width: 640px; margin: 0 auto 28px; opacity: .88; }
+  footer { text-align: center; color: var(--ink-3); font-size: 14px; padding: 40px 24px 60px; }
+
+  /* lightbox */
+  #lb { position: fixed; inset: 0; background: rgba(15,18,34,.86); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; z-index: 100; cursor: zoom-out; padding: 32px; }
+  #lb.on { display: flex; }
+  #lb img { max-width: 100%; max-height: 100%; border-radius: 12px; box-shadow: 0 30px 80px rgba(0,0,0,.5); }
+
+  /* reveal */
+  .rv { opacity: 0; transform: translateY(18px); transition: opacity .7s ease, transform .7s ease; }
+  .rv.in { opacity: 1; transform: none; }
+  @media (prefers-reduced-motion: reduce) { .rv { opacity: 1; transform: none; transition: none; } html { scroll-behavior: auto; } }
+
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+    aside.toc { display: none; }
+    nav.top .links { display: none; }
+    nav.top .btn.primary { margin-left: auto; }
+  }
+  @media (max-width: 640px) {
+    body { font-size: 17px; }
+    .hero-card { padding: 48px 26px 56px; border-radius: 22px; }
+    .grid2 { grid-template-columns: 1fr; }
+    .end .card { padding: 40px 24px; }
+    th, td { padding: 11px 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="progress"></div>
+
+<nav class="top">
+  <div class="in">
+    <div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="m3 7 9 5 9-5M12 12v10"/></svg></div>
+    <div class="brand">Modeler<small>AI model studio</small></div>
+    <div class="links">
+      <a href="#find">Find</a><a href="#size">Size</a><a href="#quantize">Quantize</a><a href="#train">Train</a><a href="#deploy">Deploy</a>
+    </div>
+    <a class="btn primary" href="#try">Try it</a>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="hero-card">
+    <span class="eyebrow">Open-weight AI · Desktop app</span>
+    <h1>I got tired of 12 browser tabs to ship one model. <span>So I built a studio.</span></h1>
+    <p class="sub">Modeler lets you download, size, quantize, fine-tune, distill and deploy open-weight AI models, all from one desktop window.</p>
+    <div class="ctas">
+      <a class="btn white" href="#try">Get started</a>
+      <a class="btn ghost" href="#find">Take the tour ↓</a>
+    </div>
+    <div class="meta"><span>⏱ 7 min read</span><span>🍎 macOS · 🐧 Linux</span><span>🐍 Python + FastAPI</span></div>
+  </div>
+</header>
+<div class="hero-shot rv">
+  <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Modeler — Home</span></div><img src="images/01-home.jpg" alt="Modeler home screen: Good morning. Let's ship a model." width="1800" height="1125"></div>
+  <figcaption>The home screen shows your machine, your models and every step of the pipeline in one place.</figcaption>
+</div>
+
+<div class="layout">
+  <aside class="toc">
+    <b>Contents</b>
+    <a href="#why">The problem</a>
+    <a href="#find">1 · Find &amp; download</a>
+    <a href="#size">2 · Will it run here?</a>
+    <a href="#quantize">3 · Quantize</a>
+    <a href="#distill">4 · Distill</a>
+    <a href="#train">5 · Data &amp; Train</a>
+    <a href="#deploy">6 · Deploy</a>
+    <a href="#ai">7 · AI help</a>
+    <a href="#hood">Under the hood</a>
+    <a href="#try">Try it</a>
+  </aside>
+
+  <article>
+    <section id="why">
+      <p class="lede">Here's the usual way to run an open-weight model in 2026.</p>
+      <p>You search Hugging Face. You guess whether a 7B model fits on your laptop. You download 15 GB over hotel Wi-Fi, and it dies at 94%. You find a GGUF converter, then a different one for MLX. You read three Reddit threads on Q4_K_M vs Q5_K_M. You rent a GPU, forget to turn it off, and pay for an idle A100 all weekend.</p>
+      <p class="big">None of these steps is hard. <em>Together they're exhausting.</em></p>
+      <p>So I built <b>Modeler</b>: a desktop app that turns <b>find → check → shrink → train → serve → chat</b> into one flow. Here's a tour.</p>
+    </section>
+
+    <section id="find">
+      <h2><span class="n c-blue">1</span>Find a model and actually get it onto your disk</h2>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Discover</span></div><img src="images/02-discover2.jpg" alt="Discover page searching Hugging Face for Qwen2.5 7B Instruct" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>Search Hugging Face, filter by GGUF, MLX, embeddings or speech, then pick the exact files you want.</figcaption>
+      </figure>
+      <p>Discover searches Hugging Face. You don't pull a whole repo: you <b>pick individual files</b>, so you can grab one GGUF quant out of twelve. I spent the most time on the downloader, because it's where small annoyances add up:</p>
+      <ul class="ticks">
+        <li><b>Pause and resume anytime.</b> If the internet drops, jobs wait and continue by themselves.</li>
+        <li><b>Survives restarts.</b> Quit mid-download and it picks up where it stopped.</li>
+        <li><b>Parallel connections</b> for files over 64 MB, each resumable on its own.</li>
+        <li><b>No duplicate downloads.</b> Files already in your Hugging Face cache are linked, not downloaded again.</li>
+        <li><b>SHA-256 verification</b> and a free-space check <i>before</i> the download starts, not at 94%.</li>
+      </ul>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Library</span></div><img src="images/03-library.jpg" alt="Library page with disk usage bar and model cards" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>The Library shows what's on disk and how much room it takes, with one-click Move to Trash.</figcaption>
+      </figure>
+    </section>
+
+    <section id="size">
+      <h2><span class="n c-orange">2</span>“Will it run here?” Know before you download 40 GB</h2>
+      <p>This is the question everyone asks, and most tools answer with a shrug. Modeler reads the model's <code>config.json</code>, safetensors or GGUF headers and tells you:</p>
+      <div class="grid2">
+        <div class="tile"><div class="ic c-violet">🧩</div><h4>What it is</h4><p>Chat LLM, embedding, reranker, classifier, encoder-decoder, vision-language, speech, diffusion, or a LoRA that needs its base.</p></div>
+        <div class="tile"><div class="ic c-teal">⚙️</div><h4>Which engine works</h4><p>MLX, llama.cpp, Ollama, vLLM or the Task server, each with ✔ / ? / ✖ and the reason why.</p></div>
+        <div class="tile"><div class="ic c-orange">📏</div><h4>Whether it fits</h4><p>Memory needed at every precision, from BF16 down to 2-bit, against <i>your</i> hardware.</p></div>
+        <div class="tile"><div class="ic c-pink">💡</div><h4>How to call it</h4><p>The right API once it's running, plus AI tips from the model card.</p></div>
+      </div>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Analyze &amp; Plan</span></div><img src="images/04-planner-result.jpg" alt="Memory-fit table per precision and RunPod GPU recommendations" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>Memory, fit, speed and quality per precision, then the cheapest cloud GPU that meets your target.</figcaption>
+      </figure>
+      <h3>The capacity planner: from “how many users?” to “$ per month”</h3>
+      <p>Answer a few plain questions (users, speed, context, requests per day, budget) and get a <b>local fit table</b>, <b>ranked RunPod GPUs</b> (best value, best quality, fastest) with $/hour and $/month, and a <b>scale-out plan</b> from 1 to 2,500 concurrent users.</p>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Capacity planner</span></div><img src="images/05-planner-result2.jpg" alt="Cost as users grow table" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>“What does this cost when it takes off?” answered before you spend a cent.</figcaption>
+      </figure>
+      <p>Memory figures are exact arithmetic. Speed starts as an estimate, and a <b>real speed test</b> on a live deployment calibrates the planner for that GPU. After that, the numbers are measured, not guessed.</p>
+      <div class="quote">If you take one idea from this post: size the model before you download it. It saves hours and dollars.</div>
+    </section>
+
+    <section id="quantize">
+      <h2><span class="n c-red">3</span>Make it smaller: quantize in one click</h2>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Quantize</span></div><img src="images/06-quantize.jpg" alt="Quantize page with MLX, GGUF, NF4, GPTQ, AWQ and FP8 options" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>Six methods. Badges show which run on your machine and which need an NVIDIA GPU.</figcaption>
+      </figure>
+      <table>
+        <thead><tr><th>Method</th><th>Best for</th><th>Runs</th></tr></thead>
+        <tbody>
+          <tr><td><b>MLX 2–8 bit</b></td><td>Apple Silicon</td><td><span class="pill ok">Locally</span></td></tr>
+          <tr><td><b>GGUF Q2–Q8</b></td><td>llama.cpp / Ollama, everywhere</td><td><span class="pill ok">Locally</span></td></tr>
+          <tr><td><b>bitsandbytes NF4 / INT8</b></td><td>QLoRA, transformers</td><td><span class="pill gpu">NVIDIA GPU</span></td></tr>
+          <tr><td><b>GPTQ / AWQ W4A16</b></td><td>vLLM serving</td><td><span class="pill gpu">NVIDIA GPU</span></td></tr>
+          <tr><td><b>FP8 dynamic</b></td><td>Ada / Hopper / Blackwell</td><td><span class="pill gpu">NVIDIA GPU</span></td></tr>
+        </tbody>
+      </table>
+      <p>No NVIDIA card? GPU-only methods run <b>on a RunPod GPU with one click</b>. The pod boots, quantizes, sends the result back to your machine and <b>shuts itself down</b>.</p>
+      <p>Then a <b>quality check</b> measures perplexity against the original, using the same method as <code>llama-perplexity</code>. You don't have to hope the 4-bit version still works. You get a number.</p>
+    </section>
+
+    <section id="distill">
+      <h2><span class="n c-violet">4</span>Distillation, drawn instead of coded</h2>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Distill Designer</span></div><img src="images/07-designer.jpg" alt="Distill Designer node graph" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>Drag nodes, connect ports, press Save &amp; run. The graph compiles to a plain PyTorch script.</figcaption>
+      </figure>
+      <p>Knowledge distillation teaches a small “student” model to imitate a big “teacher”. It's one of the best ways to get a fast model that's good at <i>your</i> task, and it's usually 400 lines of boilerplate. The Distill Designer turns it into a canvas:</p>
+      <div class="pipeline"><span>Dataset</span><i>→</i><span>Teacher + Student</span><i>→</i><span>KD loss + LoRA</span><i>→</i><span>Trainer</span><i>→</i><span>Evaluate</span><i>→</i><span>Export</span><i>→</i><span>Quantize</span></div>
+      <div class="callout"><div class="ic">🔓</div><p><b>No lock-in.</b> It compiles to <code>distill.py</code> + <code>run_pipeline.sh</code>: ordinary PyTorch + transformers, with dependencies installed on demand by <code>uv</code>. Run it on your Mac or send it to a cloud GPU.</p></div>
+    </section>
+
+    <section id="train">
+      <h2><span class="n c-teal">5</span>Your data, your model: Data Studio + Train</h2>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Data Studio</span></div><img src="images/08-data.jpg" alt="Data Studio" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>Import, clean, convert or generate training data. Everything is stored as plain JSONL.</figcaption>
+      </figure>
+      <p>Most fine-tuning guides skip the hardest part: <b>getting good data</b>. Data Studio covers it:</p>
+      <ul class="ticks">
+        <li><b>Import</b> JSONL, CSV, text or any Hugging Face dataset. Formats (chat, instruction, Q&amp;A, preference, labelled text…) are <b>detected automatically</b> and can be converted.</li>
+        <li><b>Curate</b> with switchable steps: strip HTML, filter, redact personal data, remove near-duplicates with MinHash, optional AI scoring 1–5. A funnel shows what each step removed and <i>why</i>.</li>
+        <li><b>Knowledge curation</b> turns PDFs, Word docs, web pages, code and notebooks into clean text chunks.</li>
+        <li><b>AI generation</b> creates instructions, grounded Q&amp;A, multi-turn chats, classification examples or DPO pairs.</li>
+        <li><b>Code generators</b>: write <code>def generate(ctx)</code>, call <code>ctx.emit(row)</code>, run here or on a cloud GPU.</li>
+      </ul>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Train</span></div><img src="images/09-train.jpg" alt="Train page with SFT, DPO and continued pre-training" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>SFT, DPO or continued pre-training with LoRA, QLoRA or full fine-tuning. Pick Quick test, Balanced or Thorough.</figcaption>
+      </figure>
+      <p>Training runs on <b>PyTorch</b> (NVIDIA, Apple GPU or CPU) or <b>MLX</b> on Apple Silicon, here or on RunPod, with <b>live loss charts</b>. The LoRA is merged into a full model you can quantize and deploy right away.</p>
+      <p>There's also a mode I haven't seen elsewhere: <b>neural-network heads</b>. Stack your own layers on any transformer for classification or regression. With a frozen backbone, training takes <b>seconds</b>, and the result deploys as a <code>/v1/classify</code> endpoint.</p>
+    </section>
+
+    <section id="deploy">
+      <h2><span class="n c-red">6</span>Ship it: one-click deploy, with a cost guard</h2>
+      <figure class="rv">
+        <div class="frame"><div class="bar"><i></i><i></i><i></i><span>Deploy</span></div><img src="images/10-deploy.jpg" alt="Deploy page with Run locally and Deploy on RunPod panels" loading="lazy" width="1800" height="1125"></div>
+        <figcaption>Left: an OpenAI-compatible server on your machine. Right: a vLLM pod in the cloud with a private API key.</figcaption>
+      </figure>
+      <p><b>Locally</b>, Modeler starts an OpenAI-compatible server with MLX, llama.cpp, Ollama or vLLM, and <b>picks the engine for you</b>. It refuses known-bad pairs and suggests one that works. The <b>Task server</b> runs embedding models, rerankers, classifiers and Whisper behind OpenAI-style routes like <code>/v1/embeddings</code>.</p>
+      <p><b>In the cloud</b>, you get a vLLM pod on RunPod with a private API key, extra replicas and queue-based autoscaling. A deployment is only marked <b>ready after a real test request succeeds</b>.</p>
+      <div class="grid2">
+        <div class="tile"><div class="ic c-green">💸</div><h4>Live spend</h4><p>See what you've spent this month, across every pod.</p></div>
+        <div class="tile"><div class="ic c-orange">⏸️</div><h4>Idle auto-stop</h4><p>Each deployment stops after 30 idle minutes by default.</p></div>
+        <div class="tile"><div class="ic c-red">🛑</div><h4>Monthly budget</h4><p>Blocks new launches and can shut down every pod when the budget runs out.</p></div>
+        <div class="tile"><div class="ic c-blue">⚡</div><h4>Speed test</h4><p>Real tok/s and time-to-first-token under load.</p></div>
+      </div>
+    </section>
+
+    <section id="ai">
+      <h2><span class="n c-pink">7</span>AI help where things go wrong</h2>
+      <ul class="ticks">
+        <li><b>Ask AI (⌘J)</b> sees your machine, downloads, deployments and jobs, and links you to the right page.</li>
+        <li><b>Fix with AI</b> appears on every failed job, download or deployment. It reads the logs and returns the likely cause plus ranked fixes, many of them one-click. Paid relaunches always ask first, and API keys are removed before anything is sent.</li>
+        <li><b>Code Assistant</b> runs Claude Code, OpenAI Codex CLI or Gemini CLI inside a model's folder when its code needs patching for your hardware.</li>
+        <li><b>Playground</b> streams chat with live tokens/sec, runs A/B tests of two endpoints, and gives <b>Expert advice</b> on a better system prompt and settings.</li>
+      </ul>
+    </section>
+
+    <section id="hood">
+      <h2><span class="n c-violet">⚙</span>Under the hood</h2>
+      <ul class="ticks">
+        <li><b>Python + FastAPI</b> backend and a lightweight vanilla-JS UI in a native window (pywebview). It runs in your browser too.</li>
+        <li>Heavy ML tools (MLX, vLLM, llm-compressor, transformers) are <b>fetched on demand with uv</b>, so the app stays small.</li>
+        <li><b>Secure by default:</b> the server binds to 127.0.0.1 and needs a random token each launch. API keys live in the macOS Keychain or Linux Secret Service.</li>
+        <li><b>Self-updating</b> .dmg and .AppImage builds through GitHub Releases.</li>
+        <li>Tests simulate dropped connections, outages, checksum failures and app restarts, <b>with no real cloud calls</b>.</li>
+      </ul>
+    </section>
+
+    <section id="try">
+      <h2><span class="n c-green">▶</span>Try it</h2>
+<pre><span class="p">$</span> git clone https://github.com/Subhagatoadak/Modeler.git
+<span class="p">$</span> cd Modeler
+<span class="p">$</span> uv sync
+<span class="p">$</span> uv run modeler            <span class="c"># native window</span>
+<span class="p">$</span> uv run modeler --browser  <span class="c"># or in your browser</span></pre>
+      <p>Or download the macOS <code>.dmg</code> / Linux <code>.AppImage</code> from the Releases page.</p>
+    </section>
+  </article>
+</div>
+
+<section class="end">
+  <div class="card">
+    <h2>Make the plumbing boring.</h2>
+    <p>Open-weight models are now good enough for real products. What holds people back isn't the models. It's the plumbing between “I found a model” and “my users are talking to it.” Modeler is my attempt to make that part boring, so you can spend your time on the interesting part.</p>
+    <a class="btn white" href="https://github.com/Subhagatoadak/Modeler">View on GitHub →</a>
+  </div>
+</section>
+
+<footer>Built by Subhagato Adak · Modeler is a desktop studio for open-weight AI models</footer>
+
+<div id="lb"><img alt=""></div>
+
+<script>
+  // reading progress
+  const bar = document.getElementById("progress");
+  addEventListener("scroll", () => {
+    const h = document.documentElement;
+    bar.style.width = (h.scrollTop / (h.scrollHeight - h.clientHeight)) * 100 + "%";
+  }, { passive: true });
+
+  // reveal on scroll
+  const io = new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } }), { threshold: 0.12 });
+  document.querySelectorAll(".rv").forEach((el) => io.observe(el));
+
+  // active TOC link
+  const links = [...document.querySelectorAll("aside.toc a")];
+  const spy = new IntersectionObserver((es) => es.forEach((e) => {
+    if (e.isIntersecting) links.forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "#" + e.target.id));
+  }), { rootMargin: "-40% 0px -55% 0px" });
+  document.querySelectorAll("article > section").forEach((s) => spy.observe(s));
+
+  // lightbox
+  const lb = document.getElementById("lb");
+  document.querySelectorAll(".frame img").forEach((img) => img.parentElement.addEventListener("click", () => {
+    lb.querySelector("img").src = img.src; lb.querySelector("img").alt = img.alt; lb.classList.add("on");
+  }));
+  lb.addEventListener("click", () => lb.classList.remove("on"));
+  addEventListener("keydown", (e) => { if (e.key === "Escape") lb.classList.remove("on"); });
+</script>
+</body>
+</html>

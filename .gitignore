@@ -224,3 +224,6 @@ __marimo__/
 
 # Modeler
 modeler/_build_info.json
+
+# macOS
+.DS_Store
