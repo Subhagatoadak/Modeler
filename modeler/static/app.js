@@ -4,6 +4,8 @@ import {
 } from "./core.js";
 import { renderDesigner } from "./pipeline.js";
 import { initHelper } from "./helper.js";
+import { renderData } from "./data.js";
+import { renderTrain } from "./train.js";
 
 // ======================================================================= state
 const S = { system: null, settings: null, library: [], handoff: null, timers: [], cleanups: [] };
@@ -25,6 +27,9 @@ const NAV = [
   { group: "Intelligence" },
   { id: "analyze", label: "Analyze & Plan", icon: "chart", sub: "Gemini analysis · capacity planning · RunPod sizing" },
   { id: "assistant", label: "Code Assistant", icon: "code", sub: "Claude Code / Codex / Gemini CLI edit model code in place" },
+  { group: "Data & Training" },
+  { id: "data", label: "Data Studio", icon: "database", sub: "Datasets · knowledge curation · synthetic data · data-generation code" },
+  { id: "train", label: "Train", icon: "brain", sub: "Fine-tune (SFT · DPO · pre-training) and neural-network heads - here or on RunPod" },
   { group: "Build & Ship" },
   { id: "quantize", label: "Quantize", icon: "layers", sub: "MLX · GGUF · GPTQ · AWQ · FP8 · NF4" },
   { id: "designer", label: "Distill Designer", icon: "flow", sub: "Design a knowledge-distillation pipeline visually" },
@@ -47,7 +52,7 @@ const SECTION = {
   home: ["124,58,237", "236,72,153"], discover: ["2,132,199", "6,182,212"], downloads: ["37,99,235", "14,165,233"],
   library: ["5,150,105", "20,184,166"], analyze: ["217,119,6", "234,88,12"], assistant: ["219,39,119", "147,51,234"],
   quantize: ["234,88,12", "225,29,72"], designer: ["147,51,234", "79,70,229"], deploy: ["225,29,72", "249,115,22"],
-  playground: ["13,148,136", "101,163,13"], settings: ["71,85,105", "99,102,241"],
+  playground: ["13,148,136", "101,163,13"], data: ["8,145,178", "79,70,229"], train: ["192,38,211", "234,88,12"], settings: ["71,85,105", "99,102,241"],
 };
 const PALETTES = {
   vivid: { label: "Vivid", hint: "a colour per section" }, aurora: { label: "Aurora", c: ["124,58,237", "6,182,212"] },
@@ -933,7 +938,7 @@ const PERM_MODES = [["acceptEdits", "Edit files, no shell"], ["default", "Ask (C
 
 // ======================================================================= QUANTIZE
 // Run a GPU-only job (quantization or distillation) on a RunPod pod; the result downloads back automatically.
-async function openCloudRun({ kind, method = "", repo = "", options = {}, pipeline = null, title, onJob }) {
+async function openCloudRun({ kind, method = "", repo = "", options = {}, pipeline = null, title, onJob, suggest = null, submit = null }) {
   const { el, close } = openModal(`
     <div class="row between"><h2>${icon("cloud")} ${esc(title || "Run on RunPod")}</h2><button class="btn icon ghost" data-close>${icon("x")}</button></div>
     <div class="muted small mt-s">Starts an NVIDIA GPU pod, runs the job there, streams its log here, downloads the result and then
@@ -945,7 +950,7 @@ async function openCloudRun({ kind, method = "", repo = "", options = {}, pipeli
   const repoInput = $("#crRepo", el);
   let sug = null;
   const load = async () => {
-    const body = kind === "quantize" ? { kind, method, repo: repoInput.value.trim() } : { kind, pipeline };
+    const body = kind === "quantize" ? { kind, method, repo: repoInput.value.trim() } : suggest || { kind, pipeline };
     try { sug = await api("/api/cloudrun/suggest", { method: "POST", body }); }
     catch (e) { $("#crBody", el).innerHTML = `<div class="pill red">${esc(e.message)}</div>`; return; }
     render();
@@ -978,9 +983,10 @@ async function openCloudRun({ kind, method = "", repo = "", options = {}, pipeli
         price_hr: price(g, cloud), out_dir: $("#crDest", el).value.trim(), volume_gb: sug.volume_gb };
       $("#crGo", el).disabled = true;
       try {
-        const r = kind === "quantize"
-          ? await api("/api/cloudrun/quantize", { method: "POST", body: { ...body, method, repo: repoInput.value.trim(), options } })
-          : await api("/api/cloudrun/distill", { method: "POST", body: { ...body, pipeline } });
+        const r = submit ? await submit(body)
+          : kind === "quantize"
+            ? await api("/api/cloudrun/quantize", { method: "POST", body: { ...body, method, repo: repoInput.value.trim(), options } })
+            : await api("/api/cloudrun/distill", { method: "POST", body: { ...body, pipeline } });
         close();
         toast("Pod starting - follow the log; the pod stops by itself when the result is downloaded", "ok", 6000);
         onJob?.(r.job);
@@ -1762,6 +1768,8 @@ const VIEWS = {
   home: viewHome, discover: viewDiscover, downloads: viewDownloads, library: viewLibrary, analyze: viewAnalyze,
   assistant: viewAssistant, quantize: viewQuantize, designer: (root, ctx) => renderDesigner(root, ctx, { api, go, take, loadLibrary, openCloudRun }),
   deploy: viewDeploy, playground: viewPlayground, settings: viewSettings,
+  data: (root, ctx) => renderData(root, ctx, { go, take, openCloudRun }),
+  train: (root, ctx) => renderTrain(root, ctx, { go, take, openCloudRun, openInsight, loadLibrary, modelSourceHTML, wireModelSource, readModelSource, system: () => S.system }),
 };
 
 async function route() {

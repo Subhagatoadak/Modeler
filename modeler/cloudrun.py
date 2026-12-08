@@ -13,6 +13,7 @@ Flow:
 from __future__ import annotations
 
 import base64
+import json
 import io
 import math
 import re
@@ -26,7 +27,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import distill, quantize, runpod
+from . import distill, quantize, runpod, synth, training
 from .deploy import Endpoint, EndpointRegistry
 from .downloader import DownloadManager, FileItem
 from .jobs import Job, JobRunner
@@ -117,6 +118,36 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_json({"error": "not found"}, 404)
 
+    def do_PUT(self):
+        """Uploads from Modeler (e.g. local datasets): PUT /<token>/upload/<path>?offset=N, then PUT /<token>/uploads-done."""
+        u = urlparse(self.path)
+        parts = u.path.strip("/").split("/", 2)
+        if len(parts) < 2 or parts[0] != TOKEN:
+            return self.send_json({"error": "not found"}, 404)
+        if parts[1] == "uploads-done":
+            (ROOT / "uploads.done").write_text("ok")
+            return self.send_json({"ok": True})
+        if parts[1] != "upload" or len(parts) < 3:
+            return self.send_json({"error": "not found"}, 404)
+        base = (ROOT / "uploads").resolve()
+        p = (base / unquote(parts[2])).resolve()
+        if base not in p.parents:
+            return self.send_json({"error": "bad path"}, 400)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        offset = int(parse_qs(u.query).get("offset", ["0"])[0])
+        n = int(self.headers.get("Content-Length") or 0)
+        with open(p, "r+b" if offset and p.exists() else "wb") as f:
+            f.seek(offset)
+            left = n
+            while left > 0:
+                chunk = self.rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+            f.truncate(offset + n)
+        return self.send_json({"ok": True, "size": p.stat().st_size})
+
 
 def manifest():
     files = []
@@ -149,6 +180,11 @@ if [ ! -f exit_code ]; then
     echo "▶ pod $(hostname) · $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | paste -sd ';' -)"
     command -v uv >/dev/null || {{ curl -LsSf https://astral.sh/uv/install.sh | sh; }}
     export PATH="$HOME/.local/bin:$PATH"
+    if [ -f ../uploads.expected ]; then
+      echo "  waiting for Modeler to upload the job's files…"
+      while [ ! -f ../uploads.done ]; do sleep 2; done
+      echo "  ✔ files received"
+    fi
     bash ../run.sh
   }} >> job.log 2>&1
   code=$?
@@ -222,6 +258,27 @@ def distill_spec(pipeline: dict) -> dict:
     return {"files": files, "result": result_dir, "title": f"Distill → {student} (RunPod)", "name": f"{student}-distilled"}
 
 
+def train_spec(kind: str, cfg: dict, root: Path) -> dict:
+    """Pod files for fine-tuning (kind="finetune") or a neural-network head (kind="head")."""
+    base = str(cfg.get("base") or "")
+    if not is_repo_id(base):
+        raise CloudRunError("for RunPod runs choose the base model by Hugging Face repo id (org/name) - the pod downloads it")
+    if kind == "finetune" and cfg.get("engine") == "mlx":
+        raise CloudRunError("MLX runs on your Mac - switch the engine to PyTorch for RunPod")
+    name = re.sub(r"[^\w.-]+", "-", str(cfg.get("name") or base.split("/")[-1] + ("-ft" if kind == "finetune" else "-head")))
+    out_dir = f"{WORK}/out/{name}"
+    result = (training.compile_finetune(cfg, out_dir, "cuda", root, work=WORK) if kind == "finetune"
+              else training.compile_head(cfg, out_dir, root, work=WORK))
+    if not result["ok"]:
+        raise CloudRunError("; ".join(result["errors"]))
+    script = "run_train.sh" if kind == "finetune" else "run_head.sh"
+    files = {f"out/{name}/{k}": v for k, v in result["files"].items()}  # the scripts run from their own folder
+    files["run.sh"] = (f"set -euo pipefail\nbash {out_dir}/{script}\n"
+                       f"mkdir -p {WORK}/result && mv {out_dir}/model {WORK}/result/{name}\n")
+    title = (f"Fine-tune {base.split('/')[-1]} (RunPod)" if kind == "finetune" else f"Train head on {base.split('/')[-1]} (RunPod)")
+    return {"files": files, "result": f"{WORK}/result/{name}", "title": title, "name": name, "uploads": result["uploads"]}
+
+
 def estimate(kind: str, params_b: float, method: str = "", teacher_b: float = 0.0) -> dict:
     """Rough VRAM need (GB) and runtime (hours) for picking a GPU. Distill: params_b is the student."""
     p = max(float(params_b or 1), 0.1)
@@ -229,6 +286,15 @@ def estimate(kind: str, params_b: float, method: str = "", teacher_b: float = 0.
         vram = p * 2 * 1.3 + 6  # bf16 weights + calibration activations + CUDA context headroom
         hours = {"fp8": 0.1, "bnb": 0.1}.get(method, 0.25) + p * ({"fp8": 0.01, "bnb": 0.01}.get(method, 0.06))
         disk = p * 2 * 2 + 20
+    elif kind == "head":
+        vram = p * 4 * (1.2 if method == "frozen" else 4) + 6
+        hours, disk = 0.3 + p * 0.3, p * 4 * 2 + 30
+    elif kind == "generate":
+        vram, hours, disk = p * 2 * 1.3 + 10, 0.5 + p * 0.1, p * 2 * 2 + 40
+    elif method == "qlora":
+        vram = p * 0.6 + 10  # 4-bit base + adapters + activations
+        hours = 1.0 + p * 0.6
+        disk = p * 2 * 3 + 40
     elif method == "lora":
         vram = p * 2 * 1.5 + 8  # frozen bf16 student + small adapters/optimizer + activations
         hours = 1.0 + p * 0.5
@@ -260,8 +326,15 @@ class CloudRunner:
         if max_hours <= 0:
             raise CloudRunError("max hours must be above 0 - it is the safety limit that stops a stuck pod")
         token = secrets.token_urlsafe(24)
+        uploads = {k: str(v) for k, v in (spec.get("uploads") or {}).items()}
+        for rel, local in uploads.items():
+            if not Path(local).is_file():
+                raise CloudRunError(f"file to upload not found: {local}")
+        extra = {"uploads.expected": json.dumps(sorted(uploads))} if uploads else {}
         env = {"MODELER_TOKEN": token, "MODELER_RESULT": spec["result"], "MODELER_BUNDLE": bundle(
-            {"serve.py": SERVE_PY.lstrip(), **spec["files"]}), "HF_HOME": "/workspace/hf", "PYTHONUNBUFFERED": "1"}
+            {"serve.py": SERVE_PY.lstrip(), **spec["files"], **extra}), "HF_HOME": "/workspace/hf", "PYTHONUNBUFFERED": "1"}
+        if len(env["MODELER_BUNDLE"]) > 120_000:
+            raise CloudRunError("the job's files are too large to send at pod start - keep generated scripts small")
         if self.settings.get("hf_token"):
             env["HF_TOKEN"] = self.settings.get("hf_token")
         name = "modeler-job-" + re.sub(r"[^a-z0-9-]", "-", spec["name"].lower())[:30]
@@ -275,7 +348,8 @@ class CloudRunner:
         ep = Endpoint(id=uuid.uuid4().hex[:10], name=name, kind="job", base_url=runpod.proxy_root(pod_id), pod_id=pod_id,
                       price_hr=price_hr, detail=f"{gpu_count}x {gpu_type_id} · {spec['title']}",
                       launch={"token": token, "title": spec["title"], "dest": dest_dir, "max_hours": max_hours,
-                              "result": spec["result"], "log_offset": 0, "download_id": None})
+                              "result": spec["result"], "log_offset": 0, "download_id": None,
+                              "uploads": uploads, "uploaded": not uploads})
         self.registry.add_job_pod(ep)
         job = self._job(ep)
         self.jobs.log(job, f"▶ RunPod pod {pod_id} · {gpu_count}x {gpu_type_id} · {cloud_type.lower()} cloud"
@@ -343,6 +417,10 @@ class CloudRunner:
                     booted, ep.status = True, "ready"
                     ep.ready_at = ep.ready_at or time.time()
                     self.jobs.log(job, "✔ pod is up - job output follows")
+                if not ep.launch.get("uploaded", True) and status.get("state") == "running":
+                    if not self._upload(client, root, ep, job):
+                        time.sleep(POLL)
+                        continue
                 self._pull_log(client, root, ep, job)
                 if status.get("state") == "done":
                     self._pull_log(client, root, ep, job)
@@ -356,6 +434,40 @@ class CloudRunner:
                 time.sleep(POLL)
         finally:
             client.close()
+
+    UPLOAD_CHUNK = 8 << 20
+
+    def _upload(self, client: httpx.Client, root: str, ep: Endpoint, job: Job) -> bool:
+        """Send local files (datasets) to the pod in resumable chunks. True when all are there."""
+        done = ep.launch.setdefault("upload_offsets", {})
+        for rel, local in (ep.launch.get("uploads") or {}).items():
+            size = Path(local).stat().st_size
+            off = int(done.get(rel, 0))
+            if off == 0:
+                self.jobs.log(job, f"⬆ uploading {Path(local).name} ({size / 1e6:.1f} MB)")
+            with open(local, "rb") as f:
+                while off < size or (size == 0 and rel not in done):
+                    f.seek(off)
+                    chunk = f.read(self.UPLOAD_CHUNK)
+                    try:
+                        r = client.put(f"{root}/upload/{quote(rel)}", params={"offset": off}, content=chunk, timeout=300)
+                        r.raise_for_status()
+                    except httpx.HTTPError as exc:
+                        self.jobs.log(job, f"  upload interrupted ({exc}) - retrying")
+                        return False
+                    off += len(chunk)
+                    done[rel] = off
+                    self.registry._save()
+                    if size == 0:
+                        break
+        try:
+            client.put(f"{root}/uploads-done", content=b"", timeout=60).raise_for_status()
+        except httpx.HTTPError:
+            return False
+        ep.launch["uploaded"] = True
+        self.registry._save()
+        self.jobs.log(job, "✔ upload finished - the job starts now")
+        return True
 
     def _pull_log(self, client: httpx.Client, root: str, ep: Endpoint, job: Job) -> None:
         while True:

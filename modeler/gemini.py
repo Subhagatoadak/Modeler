@@ -74,11 +74,14 @@ def _error(r: httpx.Response) -> GeminiError:
 
 
 def chat(api_key: str, messages: list[dict], model: str = "gemini-2.5-flash", system: str = SYSTEM,
-         json_mode: bool = False, timeout: float = 120) -> str:
+         json_mode: bool = False, timeout: float = 120, temperature: float | None = None,
+         max_tokens: int | None = None) -> str:
     """One multi-turn completion. json_mode asks Gemini for a bare JSON object."""
     if not api_key:
         raise GeminiError("Add a Gemini API key in Settings (get one at aistudio.google.com/apikey).")
-    cfg: dict = {"temperature": 0.2 if json_mode else 0.4}
+    cfg: dict = {"temperature": temperature if temperature is not None else (0.2 if json_mode else 0.4)}
+    if max_tokens:
+        cfg["maxOutputTokens"] = int(max_tokens)
     if json_mode:
         cfg["responseMimeType"] = "application/json"
     body = {"system_instruction": {"parts": [{"text": system}]}, "contents": _contents(messages), "generationConfig": cfg}
