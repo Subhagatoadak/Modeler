@@ -31,7 +31,7 @@ BACKENDS = {
 # (embeddings, rerankers, classifiers, encoder-decoder, vision-language, speech). Written to the app folder on launch.
 TASK_SERVER = r'''
 """Modeler task server: serves one Hugging Face model with OpenAI-style routes chosen by --task."""
-import argparse, base64, io, time, uuid
+import argparse, base64, io, os, sys, time, uuid
 import torch, uvicorn
 from fastapi import FastAPI, HTTPException, Request
 
@@ -50,6 +50,14 @@ if task == "embeddings":
 elif task == "reranker":
     from sentence_transformers import CrossEncoder
     model = CrossEncoder(args.model, device=device)
+elif task == "classifier" and os.path.exists(os.path.join(args.model, "modeler_head.json")):
+    sys.path.insert(0, args.model)  # a neural-network head trained in Modeler (Train → Neural network head)
+    from modeler_head import Predictor
+    _pred = Predictor(args.model, device)
+    info["head"] = {k: _pred.spec.get(k) for k in ("task", "labels", "metrics")}
+
+    def model(texts, top_k=3):
+        return _pred.predict([texts], top_k=top_k)[0] if isinstance(texts, str) else _pred.predict(texts, top_k=top_k)
 else:
     from transformers import pipeline
     kind = {"classifier": "text-classification", "seq2seq": "text2text-generation", "speech": "automatic-speech-recognition",

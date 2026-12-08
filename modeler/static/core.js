@@ -75,6 +75,9 @@ const P = {
   sparkles: '<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
   code: '<path d="M8 6l-6 6 6 6"/><path d="M16 6l6 6-6 6"/><path d="M14 4l-4 16"/>',
   layers: '<path d="M12 2l10 5-10 5L2 7z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/>',
+  database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  brain: '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 3 3h0a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3z"/><path d="M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 3h0a3 3 0 0 1-3-3"/><path d="M9 10h2M13 14h2"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   rocket: '<path d="M5 15c-1.5 1.5-2 5-2 5s3.5-.5 5-2"/><path d="M9 15l-3-3c1-4 4.5-9 13-9 0 8.5-5 12-9 13z"/><circle cx="15" cy="9" r="1.6"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z"/>',
   flow: '<rect x="2" y="3" width="7" height="6" rx="1.5"/><rect x="15" y="15" width="7" height="6" rx="1.5"/><rect x="15" y="3" width="7" height="6" rx="1.5"/><path d="M9 6h6"/><path d="M18.5 9v6"/>',
@@ -263,7 +266,7 @@ const STATUS_PILL = {
   failed: '<span class="pill red"><span class="d"></span>failed</span>',
   cancelled: '<span class="pill"><span class="d"></span>cancelled</span>',
 };
-export function attachConsole(root, jobId, { title, onDone } = {}) {
+export function attachConsole(root, jobId, { title, onDone, onLine } = {}) {
   const body = $("[data-body]", root), status = $("[data-status]", root), cancel = $("[data-cancel]", root);
   if (title) $("[data-title]", root).textContent = title;
   body.innerHTML = "";
@@ -279,6 +282,8 @@ export function attachConsole(root, jobId, { title, onDone } = {}) {
         const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
         const frag = document.createDocumentFragment();
         for (const l of r.lines) {
+          onLine?.(l);
+          if (l.startsWith("PROGRESS ")) continue;  // machine-readable progress for charts, not for people
           all.push(l);
           const div = document.createElement("div");
           const c = classify(l);

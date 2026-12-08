@@ -37,7 +37,7 @@ PYTHONPATH="$ROOT" uv run --with "pyinstaller>=6.6" pyinstaller \
   --add-data "$ROOT/modeler/static:modeler/static" \
   --add-data "$ROOT/modeler/_build_info.json:modeler" \
   --paths "$ROOT" --collect-submodules modeler --hidden-import modeler.cli \
-  --collect-submodules uvicorn \
+  --collect-submodules uvicorn --collect-submodules pypdf \
   --collect-submodules keyring --hidden-import keyring.backends.macOS \
   --collect-all webview \
   --hidden-import objc --hidden-import Foundation --hidden-import AppKit --hidden-import WebKit \

@@ -236,8 +236,16 @@ def inspect_local(path: str, system_kind: str) -> dict:
             adapter = json.loads((p / "adapter_config.json").read_text())
         except (OSError, ValueError):
             adapter = {"peft_type": "LORA"}
+    head = {}
+    if p.is_dir() and (p / "modeler_head.json").exists():
+        try:
+            head = json.loads((p / "modeler_head.json").read_text())
+        except (OSError, ValueError):
+            head = {"task": "classification"}
     if adapter:
         task = "adapter"
+    elif head:
+        task = "classifier"
     else:
         task = (("embeddings" if gguf_arch in GGUF_EMBED_ARCH else "chat") if "gguf" in formats and not cfg else
                 _classify(model_type, archs, files=base, has_vision=bool(cfg.get("vision_config"))))
@@ -257,6 +265,13 @@ def inspect_local(path: str, system_kind: str) -> dict:
         info["weights_missing"] = True
     if adapter:
         info["base_model"] = adapter.get("base_model_name_or_path")
+    if head:
+        info["head"] = {k: head.get(k) for k in ("task", "labels", "pooling", "metrics", "base")}
+        info["task_label"] = f"Neural-network head ({head.get('task', 'classification')}) trained in Modeler"
+        info["tips"] = [f"Trained in Modeler on {head.get('base') or 'a backbone'}"
+                        + (f" - labels: {', '.join(str(x) for x in (head.get('labels') or [])[:12])}" if head.get("labels") else ""),
+                        "Deploy with the **Task server**; call `POST /v1/classify` with `{\"input\": [\"text\"]}` or use **Try**."]
+        return info
     info["tips"] = _tips(task, engines, info)
     return info
 

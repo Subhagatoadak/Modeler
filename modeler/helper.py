@@ -19,7 +19,7 @@ from . import capacity, gemini, runpod
 from .deploy import BACKENDS, Endpoint
 
 PAGES = ("home", "discover", "downloads", "library", "analyze", "assistant", "quantize", "designer", "deploy",
-         "playground", "settings")
+         "playground", "data", "train", "settings")
 QUANT = (None, "awq", "gptq", "fp8", "bitsandbytes", "awq_marlin", "gptq_marlin", "compressed-tensors")
 LOG_TAIL = 150
 
@@ -34,6 +34,18 @@ Modeler is a desktop app (macOS/Linux) for working with open-weight LLMs. Pages 
 - Code Assistant (#/assistant): runs Claude Code, Codex or Gemini CLI in a model folder to edit code.
 - Quantize (#/quantize): MLX (Apple), GGUF via llama.cpp (any machine), and NVIDIA-only GPTQ/AWQ/FP8/bitsandbytes,
   which can run on a RunPod GPU pod ("Run on RunPod") and download back. Quality check compares perplexity.
+- Data Studio (#/data): training datasets (JSONL in <downloads>/datasets). Import files/paste/Hugging Face, view, edit
+  rows, merge, split, sample, convert formats (chat, instruction, Q&A, preference, labelled text, raw text). Knowledge
+  curation: turn PDFs, Word, HTML, code, notebooks and URLs into cleaned text chunks; curation steps (strip HTML, normalise,
+  length/quality filters, language, PII redaction, exact + near-duplicate removal, AI quality scoring). AI generation:
+  synthetic instructions, Q&A from documents, multi-turn chats, classification, preference pairs, augmentation (Gemini or
+  any endpoint). Code generators: Python `generate(ctx)` scripts (templates or AI-written) run here or on RunPod.
+- Train (#/train): fine-tune LLMs - SFT, DPO (preferences) or continued pre-training; LoRA, QLoRA (NVIDIA) or full;
+  PyTorch (CUDA/Apple GPU/CPU) or MLX on Apple Silicon; here or on a RunPod GPU, with live loss charts. Neural-network
+  heads: custom layers (linear, activation, dropout, norms, residual MLP) on any transformer backbone for classification,
+  multi-label or regression; frozen, LoRA or full backbone; deploy with the Task server (/v1/classify).
+  Training problems: out of memory → smaller batch/max length, gradient checkpointing, LoRA/QLoRA, or RunPod;
+  QLoRA needs NVIDIA; MLX does not do DPO; RunPod runs need the base model as a Hugging Face repo id.
 - Distill Designer (#/designer): drag-and-drop teacher→student pipelines (logit KD, synthetic data, LoRA) compiled to
   PyTorch; run locally or on RunPod.
 - Deploy (#/deploy): local OpenAI-compatible servers (MLX server, llama.cpp server, vLLM on NVIDIA, Ollama) or vLLM pods

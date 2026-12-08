@@ -135,6 +135,23 @@ class JobRunner:
             self.jobs[job.id] = job
         return job
 
+    def run_python(self, kind: str, title: str, fn: Callable[[Job], None], meta: dict | None = None) -> Job:
+        """Run fn(job) in a thread as a job. fn logs with self.log(job, ...) and should check job.cancelled;
+        an exception fails the job, returning normally succeeds it."""
+        job = self.start_remote(kind, title, meta, on_cancel=lambda j: setattr(j, "cancelled", True))
+
+        def go() -> None:
+            try:
+                fn(job)
+            except Exception as exc:  # noqa: BLE001 - the job log is where errors surface
+                self.log(job, f"✖ {type(exc).__name__}: {exc}")
+                self.finish(job, "failed", 1)
+                return
+            self.finish(job, "cancelled" if job.cancelled else "succeeded", 0)
+
+        threading.Thread(target=go, daemon=True).start()
+        return job
+
     def finish(self, job: Job, status: str, returncode: int | None = None) -> None:
         if job.status != "running":
             return

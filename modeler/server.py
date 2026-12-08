@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, agents, bench, capacity, cloudrun, deploy, distill, gemini, helper, modelinfo, library, quality, quantize, runpod, updater
+from . import datasets as dsets, synth, training
 from .config import Settings
 from .downloader import DownloadManager, FileItem, filename_from_url, is_online
 from .hf import HFClient, parse_repo
@@ -954,12 +956,24 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
             params = sizes.get("student", 1.0)
             est = cloudrun.estimate(kind, params, "lora" if "lora" in cfg else "", teacher_b=sizes.get("teacher", 0.0))
             params += sizes.get("teacher", 0.0)
+        elif kind in ("finetune", "head"):
+            cfg = body.get("config") or {}
+            base = str(cfg.get("base") or "")
+            params = _cloud_params_b({"repo": base}) if cloudrun.is_repo_id(base) else float(body.get("params_b") or 1.0)
+            method = cfg.get("method", "lora") if kind == "finetune" else cfg.get("backbone_mode", "frozen")
+            est = cloudrun.estimate(kind if kind == "head" else "distill", params, method)
+            if kind == "finetune" and cfg.get("objective") == "dpo" and method == "full":
+                est["vram_gb"] = int(est["vram_gb"] * 1.5)
+        elif kind == "generate":
+            model = str((body.get("params") or {}).get("model") or "")
+            params = _cloud_params_b({"repo": model}) if cloudrun.is_repo_id(model) else 1.0
+            est = cloudrun.estimate("generate", params)
         else:
             params = _cloud_params_b(body)
             est = cloudrun.estimate(kind, params, body.get("method", ""))
         options = []
         for g in capacity.load_gpus():
-            for n in ((1,) if kind == "distill" else (1, 2, 4)):
+            for n in ((1,) if kind in ("distill", "finetune", "head", "generate") else (1, 2, 4)):
                 if g.vram_gb * n >= est["vram_gb"]:
                     options.append({"gpu_id": g.id, "name": g.name, "count": n, "vram_gb": g.vram_gb * n,
                                     "price_hr": round(g.price_hr * n, 3),
@@ -1016,5 +1030,331 @@ def create_app(settings: Settings | None = None, token: str | None = None) -> Fa
                                    cwd=out, env={"HF_TOKEN": state.settings.get("hf_token") or None})
             result["job"] = job.summary()
         return result
+
+    # ------------------------------------------------------------ datasets (Data Studio)
+    def _droot() -> Path:
+        return dsets.root_dir(state.settings)
+
+    def _dpath(name: str, must_exist: bool = True) -> Path:
+        try:
+            p = dsets.path_for(_droot(), name)
+        except dsets.DatasetError as exc:
+            _err(422, str(exc))
+        if must_exist and not p.exists():
+            _err(404, f"dataset {name} not found")
+        return p
+
+    def _job_done_meta(job, path: Path, **meta):
+        job.meta["dataset"] = str(path.relative_to(_droot()))[:-len(".jsonl")]
+        dsets.save_meta(path, **meta)
+
+    @app.get("/api/datasets")
+    def datasets_list():
+        return {"root": str(_droot()), "datasets": dsets.list_datasets(_droot())}
+
+    @app.get("/api/datasets/stats")
+    def datasets_stats(name: str):
+        return dsets.stats(_dpath(name))
+
+    @app.get("/api/datasets/rows")
+    def datasets_rows(name: str, offset: int = 0, limit: int = 50, q: str = ""):
+        return dsets.preview(_dpath(name), max(0, offset), min(500, max(1, limit)), q)
+
+    @app.post("/api/datasets/rows")
+    def datasets_edit(body: dict = Body(...)):
+        p = _dpath(body.get("name", ""))
+        try:
+            n = dsets.edit_rows(p, update={int(k): v for k, v in (body.get("update") or {}).items()},
+                                delete=[int(i) for i in body.get("delete") or []], add=body.get("add") or [])
+        except (dsets.DatasetError, ValueError) as exc:
+            _err(422, str(exc))
+        return {"rows": n}
+
+    @app.post("/api/datasets/import")
+    def datasets_import(body: dict = Body(...)):
+        """kind: file (local path), content (text sent by the UI), hf (Hugging Face dataset viewer, as a job), empty."""
+        kind = body.get("kind", "file")
+        root = _droot()
+        try:
+            if kind == "hf":
+                repo = (body.get("repo") or "").strip()
+                if not cloudrun.is_repo_id(repo):
+                    _err(422, "enter a Hugging Face dataset id (org/name)")
+                name = dsets.unique_name(root, body.get("name") or repo.split("/")[-1])
+                out = dsets.path_for(root, name)
+
+                def run(job):
+                    rows = dsets.import_hf(repo, body.get("config") or "", body.get("split") or "",
+                                           int(body.get("max_rows") or 2000), state.settings.get("hf_token") or "",
+                                           log=lambda m: state.jobs.log(job, m), cancelled=lambda: job.cancelled)
+                    rows = dsets.rename_fields(rows, body.get("rename") or {})
+                    dsets.write_rows(out, rows)
+                    _job_done_meta(job, out, source=f"hf:{repo}", created=time.time())
+                    state.jobs.log(job, f"✔ {len(rows)} rows saved as {name}")
+
+                job = state.jobs.run_python("dataset", f"Import {repo}", run, meta={"dataset": name})
+                return {"job": job.summary(), "name": name}
+            if kind == "empty":
+                name = dsets.unique_name(root, body.get("name") or "my-dataset")
+                p = dsets.path_for(root, name)
+                dsets.write_rows(p, body.get("rows") or [])
+                dsets.save_meta(p, source="manual", created=time.time())
+                return {"name": name}
+            if kind == "content":
+                fname = body.get("filename") or "pasted.jsonl"
+                data = (body.get("content") or "").encode()
+                src = f"upload:{fname}"
+            else:
+                fp = Path(body.get("path") or "").expanduser()
+                if not fp.is_file():
+                    _err(422, f"file not found: {fp}")
+                fname, data, src = fp.name, fp.read_bytes(), str(fp)
+            rows = dsets.rename_fields(dsets.parse_records(fname, data, body.get("text_mode") or "lines"), body.get("rename") or {})
+            if not rows:
+                _err(422, "no rows found in the file")
+            name = dsets.unique_name(root, body.get("name") or Path(fname).stem)
+            p = dsets.path_for(root, name)
+            dsets.write_rows(p, rows)
+            dsets.save_meta(p, source=src, created=time.time())
+            return {"name": name, "rows": len(rows)}
+        except dsets.DatasetError as exc:
+            _err(422, str(exc))
+
+    @app.post("/api/datasets/op")
+    def datasets_op(body: dict = Body(...)):
+        op, root = body.get("op"), _droot()
+        try:
+            if op == "delete":
+                p = _dpath(body["name"])
+                library.move_to_trash(str(p))
+                if dsets.meta_path(p).exists():
+                    dsets.meta_path(p).unlink()
+                return {"ok": True}
+            if op == "rename":
+                p = _dpath(body["name"])
+                new = dsets.path_for(root, body["to"])
+                if new.exists():
+                    _err(409, "a dataset with that name exists")
+                p.rename(new)
+                if dsets.meta_path(p).exists():
+                    dsets.meta_path(p).rename(dsets.meta_path(new))
+                return {"name": body["to"]}
+            if op == "merge":
+                srcs = [_dpath(n) for n in body.get("names") or []]
+                if len(srcs) < 2:
+                    _err(422, "pick at least two datasets")
+                name = dsets.unique_name(root, body.get("to") or "merged")
+                n = dsets.merge(srcs, dsets.path_for(root, name), bool(body.get("shuffle", True)))
+                dsets.save_meta(dsets.path_for(root, name), source="merge:" + ",".join(body["names"]), created=time.time())
+                return {"name": name, "rows": n}
+            if op == "split":
+                tr, va, a, b = dsets.split(_dpath(body["name"]), float(body.get("valid_fraction") or 0.1), int(body.get("seed") or 0))
+                return {"train": tr.stem, "valid": va.stem, "train_rows": a, "valid_rows": b}
+            if op == "sample":
+                name = dsets.unique_name(root, body.get("to") or f"{body['name']}-sample")
+                n = dsets.sample(_dpath(body["name"]), dsets.path_for(root, name), int(body.get("n") or 100), int(body.get("seed") or 0))
+                return {"name": name, "rows": n}
+            if op == "convert":
+                target = body.get("target", "messages")
+                if target not in ("messages", "prompt_completion", "text"):
+                    _err(422, "target must be messages, prompt_completion or text")
+                name = dsets.unique_name(root, body.get("to") or f"{body['name']}-{target}")
+                n, skipped = dsets.convert(_dpath(body["name"]), dsets.path_for(root, name), target,
+                                           body.get("fields") or None, body.get("system") or "")
+                return {"name": name, "rows": n, "skipped": skipped}
+        except (dsets.DatasetError, KeyError, ValueError, OSError) as exc:
+            _err(422, str(exc))
+        _err(422, f"unknown operation {op}")
+
+    # ------------------------------------------------------------ knowledge curation
+    def _curate_job(title: str, out_name: str, load, steps: dict, ai: dict | None, source: str):
+        root = _droot()
+        name = dsets.unique_name(root, out_name)
+        out = dsets.path_for(root, name)
+
+        def run(job):
+            log = lambda m: state.jobs.log(job, m)  # noqa: E731
+            rows = load(job, log)
+            log(f"▶ curating {len(rows)} rows")
+            rows, report = dsets.curate(rows, steps, log)
+            if ai and ai.get("enabled") and rows and not job.cancelled:
+                log(f"▶ AI quality scoring (keep score ≥ {ai.get('min_score', 3)})")
+                rows, dropped = synth.ai_score(state, rows, provider=ai.get("provider"), min_score=int(ai.get("min_score", 3)),
+                                               criteria=ai.get("criteria", ""), log=log, cancelled=lambda: job.cancelled)
+                report["steps"].append({"step": "ai_score", "removed": len(dropped), "changed": 0, "left": len(rows), "reasons": {}})
+                report["examples"] += [{"reason": why, "text": dsets.row_text(r)[:300]} for r, why in dropped[:10]]
+                report["output"] = len(rows)
+            dsets.write_rows(out, rows)
+            _job_done_meta(job, out, source=source, created=time.time(), curation=report)
+            job.meta["report"] = report
+            log(f"✔ {len(rows)} rows saved as {name} (from {report['input']})")
+
+        job = state.jobs.run_python("curate", title, run, meta={"dataset": name})
+        return {"job": job.summary(), "name": name}
+
+    @app.post("/api/datasets/curate")
+    def datasets_curate(body: dict = Body(...)):
+        src = _dpath(body.get("name", ""))
+        return _curate_job(f"Curate {body['name']}", body.get("to") or f"{body['name']}-curated",
+                           lambda job, log: dsets.read_rows(src), body.get("steps") or {}, body.get("ai"), f"curated:{body['name']}")
+
+    @app.post("/api/knowledge/ingest")
+    def knowledge_ingest(body: dict = Body(...)):
+        sources = [s.strip() for s in body.get("sources") or [] if str(s).strip()]
+        if not sources:
+            _err(422, "add files, folders or web pages")
+        chunk, overlap = int(body.get("chunk_chars") or 1500), int(body.get("overlap") or 150)
+
+        def load(job, log):
+            return dsets.ingest(sources, chunk_chars=chunk, overlap=overlap, log=log, cancelled=lambda: job.cancelled)
+
+        steps = body.get("steps")
+        if steps is None:
+            steps = {k: {} for k in ("strip_html", "normalize", "length", "quality", "pii", "dedupe")}
+        return _curate_job("Build knowledge dataset", body.get("name") or "knowledge", load, steps, body.get("ai"),
+                           "knowledge:" + ", ".join(sources[:5]))
+
+    @app.get("/api/datasets/curate/defaults")
+    def curate_defaults():
+        return {"steps": dsets.CURATE_DEFAULTS, "order": dsets.CURATE_ORDER}
+
+    # ------------------------------------------------------------ synthetic data
+    @app.get("/api/synth/options")
+    def synth_options():
+        return {"modes": synth.MODES, "defaults": synth.DEFAULTS,
+                "templates": {k: {"title": v["title"], "packages": v["packages"], "code": v["code"]} for k, v in synth.CODE_TEMPLATES.items()},
+                "providers": helper.providers(state)}
+
+    @app.post("/api/synth/preview")
+    def synth_preview(body: dict = Body(...)):
+        cfg = {**(body.get("config") or {}), "count": int((body.get("config") or {}).get("per_call") or 5), "workers": 1}
+        import tempfile
+        tmp = Path(tempfile.mkdtemp()) / "preview.jsonl"
+        try:
+            stats = synth.generate(state, cfg, tmp)
+        except (synth.SynthError, helper.HelperError) as exc:
+            _err(400, str(exc))
+        rows = dsets.read_rows(tmp) if tmp.exists() else []
+        return {"rows": rows, "stats": stats}
+
+    @app.post("/api/synth/run")
+    def synth_run(body: dict = Body(...)):
+        cfg = body.get("config") or {}
+        try:
+            helper.resolve(state, cfg.get("provider"))
+        except helper.HelperError as exc:
+            _err(400, str(exc))
+        root = _droot()
+        name = body.get("name") or f"synthetic-{cfg.get('mode', 'data')}"
+        append = bool(body.get("append")) and dsets.path_for(root, name).exists()
+        name = name if append else dsets.unique_name(root, name)
+        out = dsets.path_for(root, name)
+
+        def run(job):
+            stats = synth.generate(state, cfg, out, job=job, log=lambda m: state.jobs.log(job, m))
+            _job_done_meta(job, out, source=f"synthetic:{cfg.get('mode')}", created=time.time(),
+                           synth={k: v for k, v in cfg.items() if k not in ("seed_examples",)}, stats=stats)
+
+        job = state.jobs.run_python("synth", f"Generate {cfg.get('mode', 'data')} → {name}", run, meta={"dataset": name})
+        return {"job": job.summary(), "name": name}
+
+    @app.post("/api/synth/code/ai")
+    def synth_code_ai(body: dict = Body(...)):
+        if not (body.get("description") or "").strip():
+            _err(422, "describe the data you want")
+        try:
+            return synth.write_code(state, body["description"], body.get("code") or "", body.get("provider"))
+        except (synth.SynthError, helper.HelperError) as exc:
+            _err(400, str(exc))
+
+    def _llm_env(choice: str, remote: bool) -> dict:
+        if not choice:
+            return {}
+        if choice == "gemini":
+            key = state.settings.get("gemini_api_key")
+            if not key:
+                _err(400, "add a Gemini API key in Settings")
+            return {"MODELER_LLM_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "MODELER_LLM_MODEL": state.settings.get("gemini_model") or "gemini-2.5-flash", "MODELER_LLM_KEY": key}
+        try:
+            ep = state.endpoints.route(choice.split(":", 1)[-1])
+        except (KeyError, RuntimeError) as exc:
+            _err(404, str(exc))
+        if remote and re.search(r"//(localhost|127\.|0\.0\.0\.0)", ep.base_url):
+            _err(422, f"{ep.name} runs on this machine - a RunPod pod cannot reach it; pick Gemini or a RunPod endpoint")
+        return {"MODELER_LLM_URL": ep.base_url, "MODELER_LLM_MODEL": ep.model or "default", "MODELER_LLM_KEY": ep.api_key or ""}
+
+    @app.post("/api/synth/code/run")
+    def synth_code_run(body: dict = Body(...)):
+        code = body.get("code") or ""
+        try:
+            pkgs = synth.packages(body.get("packages") or "")
+            files = synth.code_files(code)
+        except synth.SynthError as exc:
+            _err(422, str(exc))
+        n, seed = max(1, int(body.get("n") or 100)), int(body.get("seed") or 0)
+        params = body.get("params") or {}
+        if isinstance(params, str):
+            try:
+                params = json.loads(params or "{}")
+            except ValueError:
+                _err(422, "params must be JSON")
+        root = _droot()
+        base = re.sub(r"[^\w.-]+", "-", body.get("name") or "generated").strip("-.") or "generated"
+        if body.get("where") == "runpod":
+            name = dsets.unique_name(root, base)
+            spec = synth.cloud_spec(code, pkgs, name, n, seed, params, _llm_env(body.get("llm") or "", True))
+            return _cloud_launch(spec, {**body, "out_dir": str(root)})
+        name = dsets.unique_name(root, base)
+        out = dsets.path_for(root, name)
+        work = Path(state.settings.get("download_dir")).expanduser() / "generators" / name
+        work.mkdir(parents=True, exist_ok=True)
+        for k, v in files.items():
+            (work / k).write_text(v)
+        env = {"MODELER_N": str(n), "MODELER_SEED": str(seed), "MODELER_PARAMS": json.dumps(params), "MODELER_OUT": str(out),
+               **_llm_env(body.get("llm") or "", False)}
+        job = state.jobs.start("generate", f"Generate data → {name}", synth.local_command(work, pkgs), cwd=str(work), env=env,
+                               meta={"dataset": name})
+        return {"job": job.summary(), "name": name}
+
+    # ------------------------------------------------------------ training (fine-tune + neural-network head)
+    @app.get("/api/train/options")
+    def train_options():
+        return {"objectives": training.OBJECTIVES, "methods": training.METHODS, "head_tasks": training.HEAD_TASKS,
+                "layer_types": training.LAYER_TYPES, "activations": training.ACTIVATIONS,
+                "finetune_defaults": training.FT_DEFAULTS, "head_defaults": training.HEAD_DEFAULTS,
+                "runs_dir": str(Path(state.settings.get("download_dir")).expanduser() / "training-runs")}
+
+    @app.post("/api/train/compile")
+    def train_compile(body: dict = Body(...)):
+        kind, cfg = body.get("kind", "finetune"), body.get("config") or {}
+        name = re.sub(r"[^\w.-]+", "-", cfg.get("name") or (str(cfg.get("base") or "model").rstrip("/").split("/")[-1]
+                                                            + ("-ft" if kind == "finetune" else "-head"))).strip("-.")
+        out = body.get("out_dir") or str(Path(state.settings.get("download_dir")).expanduser() / "training-runs" / name)
+        if kind == "finetune":
+            res = training.compile_finetune(cfg, out, state.system().get("kind", "cpu"), _droot())
+        elif kind == "head":
+            res = training.compile_head(cfg, out, _droot())
+        else:
+            _err(422, "kind must be finetune or head")
+        res.pop("uploads", None)
+        if res["ok"] and (body.get("write") or body.get("run")):
+            training.write_files(out, res["files"])
+        if res["ok"] and body.get("run"):
+            script = "run_train.sh" if kind == "finetune" else "run_head.sh"
+            job = state.jobs.start("train", f"{'Fine-tune' if kind == 'finetune' else 'Train head'} → {name}",
+                                   ["bash", str(Path(out).expanduser() / script)], cwd=str(Path(out).expanduser()),
+                                   env={"HF_TOKEN": state.settings.get("hf_token") or None, "PYTHONUNBUFFERED": "1"},
+                                   meta={"output": res["result"], "kind": kind})
+            res["job"] = job.summary()
+        return res
+
+    @app.post("/api/cloudrun/train")
+    def cloudrun_train(body: dict = Body(...)):
+        try:
+            spec = cloudrun.train_spec(body.get("kind", "finetune"), body.get("config") or {}, _droot())
+        except cloudrun.CloudRunError as exc:
+            _err(422, str(exc))
+        return _cloud_launch(spec, body)
 
     return app
